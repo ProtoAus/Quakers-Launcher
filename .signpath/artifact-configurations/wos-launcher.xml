@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath artifact configuration "wos-launcher": the GitHub artifact WOS-Launcher-unsigned is a zip holding
+     WOS-Launcher.exe at its root. The metadata restrictions match build.rs's version resource. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="WOS-Launcher.exe" product-name="World of Surf" company-name="World of Surf" original-filename="WOS-Launcher.exe">
+      <authenticode-sign/>
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

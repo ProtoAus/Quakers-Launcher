@@ -1,0 +1,146 @@
+# WOS-Launcher.exe for Windows, built on a GitHub-hosted runner so SignPath Foundation can sign it
+# (policy: https://proto.bar/worldofsurf/codesigning.html). Every push and pull request builds and tests.
+# A signing request is made only by a manual run on main with "sign" ticked; an approver still has to
+# approve it in SignPath. Setup (repository variables and secret): .signpath/README.md.
+name: windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: Submit this build to SignPath for signing (main only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 240   # a signing request waits for an approver
+    env:
+      RUST_TOOLCHAIN: "1.100.1"
+      TARGET: x86_64-pc-windows-msvc
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --target $env:TARGET
+          rustup default $env:RUST_TOOLCHAIN
+          rustc -vV
+
+      - name: Test
+        shell: pwsh
+        run: cargo test --locked --target $env:TARGET
+
+      - name: Build WOS-Launcher.exe
+        shell: pwsh
+        run: |
+          cargo build --locked --release --bin WOS-Launcher --target $env:TARGET *> build.log
+          $rc = $LASTEXITCODE
+          Get-Content build.log
+          if ($rc -ne 0) { throw "cargo build exit $rc" }
+          if (Select-String -Path build.log -Pattern 'warning' -SimpleMatch -Quiet) { throw 'build warnings' }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item "target/$env:TARGET/release/WOS-Launcher.exe" out/WOS-Launcher.exe
+
+      - name: Check the resource (icon, version info)
+        shell: pwsh
+        run: |
+          $v = (Get-Item out/WOS-Launcher.exe).VersionInfo
+          $want = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          if ($v.ProductName -ne 'World of Surf' -or $v.ProductVersion -ne $want -or $v.OriginalFilename -ne 'WOS-Launcher.exe') {
+            throw "version resource: '$($v.ProductName)' '$($v.ProductVersion)' '$($v.OriginalFilename)' (want World of Surf $want)"
+          }
+          Add-Type -AssemblyName System.Drawing
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon((Resolve-Path out/WOS-Launcher.exe))
+          $px = $icon.ToBitmap().GetPixel(16, 4)
+          "icon pixel (16,4): $px"
+          if ($px.R -lt 200 -or $px.G -gt 140) { throw 'the exe does not carry the red DL icon' }
+
+      - name: Provenance
+        shell: pwsh
+        run: |
+          $exe = Get-Item out/WOS-Launcher.exe
+          [ordered]@{
+            commit       = '${{ github.sha }}'
+            ref          = '${{ github.ref }}'
+            run_id       = '${{ github.run_id }}'
+            run_attempt  = '${{ github.run_attempt }}'
+            run_url      = '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+            rustc        = (rustc -V)
+            target       = $env:TARGET
+            unsigned_sha256 = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+            unsigned_size   = $exe.Length
+          } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM provenance.json
+          Get-Content provenance.json
+
+      - name: Upload unsigned exe
+        id: upload-unsigned
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: WOS-Launcher-unsigned
+          path: out/WOS-Launcher.exe
+          if-no-files-found: error
+
+      - name: Upload provenance
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: provenance
+          path: provenance.json
+          if-no-files-found: error
+
+      - name: Signing configured?
+        if: github.event_name == 'workflow_dispatch' && inputs.sign
+        shell: pwsh
+        env:
+          ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+        run: |
+          if ('${{ github.ref }}' -ne 'refs/heads/main') { throw 'sign only from main' }
+          if (-not $env:ORG -or $env:HAS_TOKEN -ne 'true') { throw 'set SIGNPATH_ORGANIZATION_ID (variable) and SIGNPATH_API_TOKEN (secret): .signpath/README.md' }
+
+      - name: Sign with SignPath
+        if: github.event_name == 'workflow_dispatch' && inputs.sign
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'Quakers-Launcher' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG || 'wos-launcher' }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 10800
+          output-artifact-directory: signed
+
+      - name: Check the signature
+        if: github.event_name == 'workflow_dispatch' && inputs.sign
+        shell: pwsh
+        run: |
+          $s = Get-AuthenticodeSignature signed/WOS-Launcher.exe
+          "status: $($s.Status)  signer: $($s.SignerCertificate.Subject)  timestamp: $($s.TimeStamperCertificate.Subject)"
+          if ($s.Status -ne 'Valid') { throw "signature: $($s.Status) $($s.StatusMessage)" }
+          if (-not $s.TimeStamperCertificate) { throw 'no timestamp: the signature would expire with the certificate' }
+
+      - name: Upload signed exe
+        if: github.event_name == 'workflow_dispatch' && inputs.sign
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: WOS-Launcher-signed
+          path: signed/WOS-Launcher.exe
+          if-no-files-found: error

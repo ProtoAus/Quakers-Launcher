@@ -5,6 +5,13 @@ A Minecraft-style launcher and content-distribution setup for playtesting **quak
 
 Ships **Windows x64 and Linux x64** from one manifest and one object tree.
 
+## Code signing policy
+
+World of Surf's Windows launcher, `WOS-Launcher.exe`, is built from this repository by GitHub Actions
+(`.github/workflows/windows.yml`) and signed through SignPath Foundation: free code signing provided by
+[SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+Team roles, what is signed and the privacy statement: <https://proto.bar/worldofsurf/codesigning.html>.
+
 ## How it fits together
 
 ```
