@@ -713,6 +713,7 @@ fn active() -> Option<Arc<State>> {
 struct Screen;
 impl Drop for Screen {
     fn drop(&mut self) {
+        let _ = execute!(io::stdout(), event::DisableBracketedPaste);
         let _ = execute!(
             io::stdout(),
             LeaveAlternateScreen,
@@ -734,6 +735,9 @@ fn render_loop(state: &State, ready: mpsc::Sender<Result<()>>) {
         let _raw = RawMode;
         let _screen = Screen;
         execute!(io::stdout(), EnterAlternateScreen, cursor::Hide)?;
+        // A pasted folder arrives as one Event::Paste where the terminal supports it (its
+        // newline is dropped); elsewhere (the legacy Windows console) as key presses.
+        let _ = execute!(io::stdout(), event::EnableBracketedPaste);
         let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         let mut rate = Rate::default();
         let mut last = Instant::now();
@@ -760,20 +764,21 @@ fn render_loop(state: &State, ready: mpsc::Sender<Result<()>>) {
                     ..
                 } => draw_choice(f, question, detail, *yes, tick, &info),
                 Page::Download(p, _) => draw_download(f, p, &rate, tick, false, &info),
+                // The folder question shows its path itself; its rows go to the consent text.
                 Page::Menu {
                     title,
                     detail,
                     options,
                     selected,
                     ..
-                } => draw_menu(f, title, detail, options, *selected, tick, &info),
+                } => draw_menu(f, title, detail, options, *selected, tick, &Info::default()),
                 Page::Input {
                     title,
                     detail,
                     value,
                     cursor,
                     ..
-                } => draw_input(f, title, detail, value, *cursor, tick, &info),
+                } => draw_input(f, title, detail, value, *cursor, tick, &Info::default()),
                 Page::Dismiss { title, detail, .. } => {
                     draw_notice(f, title, detail, tick, "[ Enter / Esc ] Close", &info)
                 }
@@ -987,6 +992,11 @@ pub fn choose(question: &str, detail: &str, assume_yes: bool) -> Result<bool> {
 }
 pub fn confirm(question: &str, assume_yes: bool) -> Result<bool> {
     choose(question, "", assume_yes)
+}
+
+/// P2558: the player pressed Esc on a status page (the update check): waiting work stops.
+pub fn cancelled() -> bool {
+    active().is_some_and(|s| s.quit.load(Ordering::Relaxed))
 }
 
 /// P2558: the folder and versions shown under every screen. Plain-text runs print nothing.
@@ -1470,10 +1480,12 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let detail = "C:\\Users\\jthor\\Downloads\nThis folder already holds other files; the game's files go beside them. Choose an empty folder to keep them apart.\n\nAutomatic updates; services see your IP.\nproto.bar / dl.proto.bar · no files uploaded.";
-        for (w, h) in [(120, 30), (80, 24), (60, 24)] {
+        // The order the launcher sends: path, privacy (the consent), then the folder's note.
+        let detail = "C:\\Users\\jthor\\Downloads\nAutomatic updates; services see your IP.\nproto.bar / dl.proto.bar · no files uploaded.\nThis folder already holds other files; the game's files go beside them. Choose an empty folder to keep them apart.";
+        for (w, h) in [(120, 30), (80, 24), (80, 20), (60, 24)] {
             let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-            t.draw(|f| draw_menu(f, "Install World of Surf here?", detail, &options, 1, 0, &info()))
+            // The render loop draws the folder question without the info lines.
+            t.draw(|f| draw_menu(f, "Install World of Surf here?", detail, &options, 1, 0, &Info::default()))
                 .unwrap();
             let b = t.backend().buffer();
             let s = text(b);
@@ -1484,6 +1496,11 @@ mod tests {
             assert!(b.content.iter().all(|c| c.bg == BLACK));
             if w >= 80 {
                 assert!(s.contains("Downloads"), "{w}x{h}\n{s}");
+                assert!(s.contains("services see your IP"), "{w}x{h}\n{s}");
+                assert!(s.contains("no files uploaded"), "{w}x{h}\n{s}");
+            }
+            if h >= 24 {
+                assert!(s.contains("Choose an empty folder"), "{w}x{h}\n{s}");
             }
             save_snapshot(&format!("menu-{w}x{h}.json"), b);
         }

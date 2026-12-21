@@ -34,18 +34,17 @@ pub enum Kind {
 
 /// Anything an earlier launcher, archive or checkout left that makes this folder an install.
 /// Broad on purpose: a folder that looks like an install keeps today's behaviour (no question).
-/// A cancelled first run leaves only .ftesurf-updater/{install.lock,consent}: still fresh.
+/// A cancelled first run leaves only .ftesurf-updater/{install.lock,consent}: still fresh. A
+/// game folder (ftesurf/, worldofsurf/) counts only with game files in it: a whole install that
+/// a player named "WorldofSurf" inside Downloads does not make Downloads an install.
 pub fn is_install(dir: &Path) -> Result<bool> {
+    if holds_install(dir)? {
+        return Ok(true);
+    }
     let present = |rel: &str| -> Result<bool> { Ok(u::inspect(&dir.join(rel))?.is_some()) };
     for rel in [
         ".git",
-        "default.fmf",
-        "ftesurf",
-        "worldofsurf",
-        ".ftesurf-updater/state.json",
-        ".ftesurf-updater/installed.json",
         ".ftesurf-updater/pending.json",
-        ".ftesurf-updater/identity",
         ".ftesurf-updater/download",
         ".ftesurf-updater/ingame",
         ".ftesurf-updater/migrate.json",
@@ -62,6 +61,37 @@ pub fn is_install(dir: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// An install that has been made, not a checkout or a half-started one: what an ancestor of
+/// a chosen folder must not be (a dotfiles ~/.git is not an install).
+fn holds_install(dir: &Path) -> Result<bool> {
+    let present = |rel: &str| -> Result<bool> { Ok(u::inspect(&dir.join(rel))?.is_some()) };
+    for rel in [
+        "default.fmf",
+        ".ftesurf-updater/state.json",
+        ".ftesurf-updater/installed.json",
+        ".ftesurf-updater/identity",
+    ] {
+        if present(rel)? {
+            return Ok(true);
+        }
+    }
+    for id in [Identity::Legacy, Identity::WorldOfSurf] {
+        if u::gamedir_counts(dir, id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The install a folder sits inside (its game data, say), if any: installing there would put a
+/// second install inside the first.
+pub fn enclosing_install(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .skip(1)
+        .find(|a| holds_install(a).unwrap_or(false))
+        .map(Path::to_path_buf)
 }
 
 pub fn kind(dir: &Path) -> Result<Kind> {
@@ -133,18 +163,19 @@ pub fn prepare(dir: &Path) -> Result<()> {
 }
 
 /// Puts a copy of this launcher in an install that has none, so the game's in-game restart and
-/// the player find one there. An existing launcher (or a link) is left alone: the game refreshes
-/// it from the signed feed. Returns whether a copy was made.
+/// the player find one there: also in the launcher's own folder when it was saved under another
+/// name (WOS-Launcher-0.1.9.exe). An existing launcher (or a link) is left alone: the game
+/// refreshes it from the signed feed. Returns whether a copy was made.
 pub fn place_launcher(root: &Path, exe: &Path) -> Result<bool> {
     let dest = root.join(LAUNCHER_NAME);
     if u::inspect(&dest)?.is_some() {
         return Ok(false);
     }
-    if exe.parent().is_some_and(|p| same_dir(p, root)) {
-        return Ok(false);
-    }
     let tmp = root.join(format!(".{LAUNCHER_NAME}.{}.tmp", std::process::id()));
-    fs::copy(exe, &tmp).with_context(|| format!("cannot copy the launcher to {}", root.display()))?;
+    if let Err(e) = fs::copy(exe, &tmp) {
+        fs::remove_file(&tmp).ok();
+        return Err(e).with_context(|| format!("cannot copy the launcher to {}", root.display()));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -159,13 +190,6 @@ pub fn place_launcher(root: &Path, exe: &Path) -> Result<bool> {
         return Err(e).with_context(|| format!("cannot place {}", dest.display()));
     }
     Ok(true)
-}
-
-fn same_dir(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
 }
 
 /// %LOCALAPPDATA%\WorldofSurf on Windows; $XDG_CONFIG_HOME/worldofsurf (or ~/.config/...)
@@ -262,8 +286,6 @@ mod tests {
             "ftesurf64",
             "WorldofSurf.exe",
             "worldofsurf64",
-            "ftesurf",
-            "worldofsurf",
             ".git",
             ".ftesurf-updater/state.json",
             ".ftesurf-updater/pending.json",
@@ -281,6 +303,44 @@ mod tests {
             assert!(is_install(&t.0).unwrap(), "{rel}");
             assert_eq!(kind(&t.0).unwrap(), Kind::Install, "{rel}");
         }
+    }
+
+    #[test]
+    fn a_game_folder_counts_only_with_game_files() {
+        let t = tmp("gamedir");
+        // A whole install named after the game folder, inside Downloads.
+        let inner = t.0.join("WorldofSurf");
+        fs::create_dir_all(inner.join("worldofsurf")).unwrap();
+        fs::write(inner.join("default.fmf"), b"x").unwrap();
+        for leaf in ["menu.dat", "csprogs.dat"] {
+            fs::write(inner.join("worldofsurf").join(leaf), b"x").unwrap();
+        }
+        assert!(is_install(&inner).unwrap());
+        assert!(!is_install(&t.0).unwrap(), "the parent of an install is not one");
+        assert_eq!(kind(&t.0).unwrap(), Kind::Other(1));
+        fs::create_dir_all(t.0.join("ftesurf")).unwrap();
+        assert!(!is_install(&t.0).unwrap(), "an empty ftesurf/ is not an install");
+        for leaf in ["menu.dat", "qwprogs.dat"] {
+            fs::write(t.0.join("ftesurf").join(leaf), b"x").unwrap();
+        }
+        assert!(is_install(&t.0).unwrap(), "an unpacked archive's ftesurf/ is");
+    }
+
+    #[test]
+    fn a_folder_inside_an_install_names_that_install() {
+        let t = tmp("enclosing");
+        let game = t.0.join("WoS");
+        fs::create_dir_all(game.join("worldofsurf/maps")).unwrap();
+        assert_eq!(enclosing_install(&game.join("worldofsurf")), None);
+        fs::create_dir_all(game.join(".ftesurf-updater")).unwrap();
+        fs::write(game.join(".ftesurf-updater/state.json"), b"{}").unwrap();
+        assert_eq!(enclosing_install(&game.join("worldofsurf")), Some(game.clone()));
+        assert_eq!(enclosing_install(&game.join("worldofsurf/maps/new")), Some(game.clone()));
+        assert_eq!(enclosing_install(&game), None, "the install itself");
+        // a checkout above (a dotfiles ~/.git) is not an install
+        let home = tmp("dotfiles");
+        fs::create_dir_all(home.0.join(".git")).unwrap();
+        assert_eq!(enclosing_install(&home.0.join("Games/WoS")), None);
     }
 
     #[test]
@@ -338,7 +398,8 @@ mod tests {
         fs::write(&exe, b"newer").unwrap();
         assert!(!place_launcher(&dst.0, &exe).unwrap(), "an existing launcher stays");
         assert_eq!(fs::read(dst.0.join(LAUNCHER_NAME)).unwrap(), b"new launcher");
-        assert!(!place_launcher(&src.0, &exe).unwrap(), "its own folder");
+        assert!(place_launcher(&src.0, &exe).unwrap(), "its own folder, other name");
+        assert!(!place_launcher(&src.0, &exe).unwrap());
         let leftovers: Vec<_> = fs::read_dir(&dst.0)
             .unwrap()
             .map(|e| e.unwrap().file_name())
