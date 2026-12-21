@@ -97,7 +97,9 @@ async fn main() {
 /// P2558: the feed is ~280 KB and grows every release. The old 8 s limit on the whole request
 /// cut slow or distant connections off mid-body, which reqwest reports only as "error decoding
 /// response body" (players saw "Update service unavailable"). An attempt now fails when nothing
-/// arrives for FEED_STALL or the whole takes FEED_TOTAL; network failures are retried.
+/// arrives for `stall` or the whole takes `total`. Only a server that answered is retried (its
+/// body broke off, or 5xx/408/429): no answer at all (offline, a dead link) still falls back to
+/// offline play within `headers`, as quickly as before. Esc cancels at once.
 #[derive(Clone, Copy)]
 struct Limits {
     /// The whole request, body included.
@@ -130,13 +132,20 @@ fn reqwest_errors(e: &anyhow::Error) -> impl Iterator<Item = &reqwest::Error> {
     e.chain().filter_map(|c| c.downcast_ref::<reqwest::Error>())
 }
 
-/// The network or the server's load, not the feed itself: another attempt may succeed.
-fn retryable(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.is::<Stalled>())
-        || reqwest_errors(e).any(|r| match r.status() {
-            Some(s) => s.is_server_error() || matches!(s.as_u16(), 408 | 429),
-            None => !r.is_builder(),
-        })
+/// One attempt's failure, and whether another attempt could read the feed.
+struct Failure {
+    error: anyhow::Error,
+    retry: bool,
+}
+fn failed(error: impl Into<anyhow::Error>, retry: bool) -> Failure {
+    Failure { error: error.into(), retry }
+}
+
+/// Resolves once the player pressed Esc (never in a plain-text run).
+async fn cancel_pressed() {
+    while !ui::cancelled() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// What the player reads when the feed cannot be read: the cause in words, then the details.
@@ -161,34 +170,43 @@ async fn fetch_once(
     url: reqwest::Url,
     limits: Limits,
     mut progress: impl FnMut(u64, Option<u64>),
-) -> Result<String> {
+) -> std::result::Result<String, Failure> {
     let send = client
         .get(url)
         .timeout(limits.total)
         .header("Cache-Control", "no-cache")
         .send();
-    let mut r = tokio::time::timeout(limits.headers, send)
-        .await
-        .map_err(|_| Stalled(limits.headers))??
-        .error_for_status()?;
+    // No answer (DNS, connect, TLS, no headers): not retried, so offline play starts soon.
+    let r = match tokio::time::timeout(limits.headers, send).await {
+        Err(_) => return Err(failed(Stalled(limits.headers), false)),
+        Ok(Err(e)) => return Err(failed(e, false)),
+        Ok(Ok(r)) => r,
+    };
+    let status = r.status();
+    let mut r = r.error_for_status().map_err(|e| {
+        failed(e, status.is_server_error() || matches!(status.as_u16(), 408 | 429))
+    })?;
     let total = r.content_length();
-    if let Some(n) = total {
-        ensure!(n <= u::MAX_FEED as u64, "manifest too large");
+    if total.is_some_and(|n| n > u::MAX_FEED as u64) {
+        return Err(failed(anyhow::anyhow!("manifest too large"), false));
     }
     let mut bytes = Vec::new();
     loop {
-        let chunk = tokio::time::timeout(limits.stall, r.chunk())
-            .await
-            .map_err(|_| Stalled(limits.stall))??;
-        let Some(chunk) = chunk else { break };
-        ensure!(
-            bytes.len() + chunk.len() <= u::MAX_FEED,
-            "manifest too large"
-        );
+        // The server answered: a body that stalls or breaks off is worth another attempt.
+        let chunk = match tokio::time::timeout(limits.stall, r.chunk()).await {
+            Err(_) => return Err(failed(Stalled(limits.stall), true)),
+            Ok(Err(e)) => return Err(failed(e, true)),
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(chunk))) => chunk,
+        };
+        if bytes.len() + chunk.len() > u::MAX_FEED {
+            return Err(failed(anyhow::anyhow!("manifest too large"), false));
+        }
         bytes.extend_from_slice(&chunk);
         progress(bytes.len() as u64, total);
     }
-    String::from_utf8(bytes).context("manifest is not UTF-8")
+    String::from_utf8(bytes)
+        .map_err(|e| failed(anyhow::Error::new(e).context("manifest is not UTF-8"), false))
 }
 
 /// Reads a signed feed's bytes (verification is the caller's), retrying network failures.
@@ -216,7 +234,7 @@ async fn fetch_with(
     loop {
         let started = Instant::now();
         let mut shown = started;
-        let result = fetch_once(client, url.clone(), limits, |got, total| {
+        let once = fetch_once(client, url.clone(), limits, |got, total| {
             // A fast connection never sees this; a slow one sees that it is moving.
             if shown.elapsed() >= Duration::from_millis(500) {
                 shown = Instant::now();
@@ -229,24 +247,30 @@ async fn fetch_with(
                     ),
                 );
             }
-        })
-        .await;
+        });
+        let result = tokio::select! {
+            r = once => r,
+            () = cancel_pressed() => anyhow::bail!("launcher cancelled"),
+        };
         match result {
             Ok(text) => return Ok(text),
-            Err(e) if attempt < attempts && retryable(&e) => {
+            Err(f) if f.retry && attempt < attempts => {
                 ui::message(
                     "Checking for updates\u{2026}",
                     &format!(
                         "{}.\nTrying again ({} of {attempts})\u{2026}",
-                        explain(&e, &host),
+                        explain(&f.error, &host),
                         attempt + 1
                     ),
                 )?;
-                tokio::time::sleep(limits.backoff * attempt).await;
+                tokio::select! {
+                    () = tokio::time::sleep(limits.backoff * attempt) => (),
+                    () = cancel_pressed() => anyhow::bail!("launcher cancelled"),
+                }
                 attempt += 1;
             }
-            Err(e) if attempt > 1 => return Err(e.context(format!("{attempt} attempts"))),
-            Err(e) => return Err(e),
+            Err(f) if attempt > 1 => return Err(f.error.context(format!("{attempt} attempts"))),
+            Err(f) => return Err(f.error),
         }
     }
 }
@@ -276,7 +300,12 @@ fn pick_root(a: &Args) -> Result<Option<Pick>> {
         return Ok(Some(Pick { root: here, approved: false, asked: false }));
     }
     let config = folder::config_dir();
-    let mut proposal = folder::remembered(config.as_deref()).unwrap_or_else(|| here.clone());
+    let remembered = folder::remembered(config.as_deref());
+    if a.offline || a.dry_run {
+        // Nothing would be installed: play or check the remembered install, else as before.
+        return Ok(Some(Pick { root: remembered.unwrap_or(here), approved: false, asked: false }));
+    }
+    let mut proposal = remembered.unwrap_or_else(|| here.clone());
     let mut problem = String::new();
     const OTHER: &str = "Choose another folder\u{2026}";
     loop {
@@ -287,6 +316,14 @@ fn pick_root(a: &Args) -> Result<Option<Pick>> {
             i.latest.clear();
         });
         let kind = folder::kind(&proposal);
+        if !matches!(kind, Ok(folder::Kind::Install)) {
+            if let Some(install) = folder::enclosing_install(&proposal) {
+                // A second install inside the first (its game data, say) is never offered.
+                problem = format!("{shown} is inside this install; use it, or choose a folder outside it.");
+                proposal = install;
+                continue;
+            }
+        }
         let (title, note, first) = match &kind {
             Ok(folder::Kind::Install) => (
                 "World of Surf is installed here",
@@ -306,16 +343,20 @@ fn pick_root(a: &Args) -> Result<Option<Pick>> {
             ),
             Err(e) => ("Choose a folder for World of Surf", format!("{e:#}"), ""),
         };
+        let fresh = !matches!(kind, Ok(folder::Kind::Install));
+        // Most important first: a short terminal cuts the end. Installing here is consent to
+        // the downloads, so their privacy note comes before the folder's own note.
+        let privacy = if fresh {
+            "Automatic updates; services see your IP.\nproto.bar / dl.proto.bar \u{b7} no files uploaded."
+        } else {
+            ""
+        };
         let mut detail = shown.clone();
-        for line in [note.as_str(), problem.as_str()] {
+        for line in [problem.as_str(), privacy, note.as_str()] {
             if !line.is_empty() {
                 detail.push('\n');
                 detail.push_str(line);
             }
-        }
-        let fresh = !matches!(kind, Ok(folder::Kind::Install));
-        if fresh {
-            detail.push_str("\n\nAutomatic updates; services see your IP.\nproto.bar / dl.proto.bar \u{b7} no files uploaded.");
         }
         let mut options = Vec::new();
         if !first.is_empty() {
@@ -564,7 +605,11 @@ async fn run(a: &Args) -> Result<()> {
         // Best effort: neither stops an install or a game.
         let _ = folder::remember(folder::config_dir().as_deref(), &root);
         if let Err(e) = folder::place_launcher(&root, &std::env::current_exe()?) {
-            ui::message("Could not put a launcher copy in the game folder.", &format!("{e:#}"))?;
+            ui::message(
+                "Could not put a launcher copy in the game folder; the game still installs.",
+                &format!("{e:#}"),
+            )?;
+            tokio::time::sleep(Duration::from_secs(4)).await;
         }
     }
     let have = u::load_state(&root, id)
@@ -639,13 +684,6 @@ async fn run(a: &Args) -> Result<()> {
             "",
         )?;
         false
-    } else if a.yes || a.enable_updates {
-        if !a.dry_run {
-            u::write_meta(&root, "consent", b"1\n", id)?;
-        }
-        true
-    } else if a.offline {
-        false
     } else if pick.approved {
         // P2558: "Install here" answered the first-run download question.
         install_approved = !installed;
@@ -653,6 +691,13 @@ async fn run(a: &Args) -> Result<()> {
             u::write_meta(&root, "consent", b"1\n", id)?;
         }
         true
+    } else if a.yes || a.enable_updates {
+        if !a.dry_run {
+            u::write_meta(&root, "consent", b"1\n", id)?;
+        }
+        true
+    } else if a.offline {
+        false
     } else if consent.exists() && (installed || fs::read_to_string(&consent)?.trim() == "1") {
         fs::read_to_string(&consent)?.trim() == "1"
     } else {
@@ -793,6 +838,10 @@ async fn run(a: &Args) -> Result<()> {
         )
         .await?;
         ui::message(&format!("World of Surf {} is ready.", m.version), "")?;
+        ui::update_info(|i| {
+            i.installed = m.version.clone();
+            i.latest = m.version.clone();
+        });
         launch_manifest = Some(m);
     }
     if let Some(client) = client.as_ref().filter(|_| launch_manifest.is_none()) {
@@ -983,6 +1032,8 @@ mod tests {
         /// Half the body, then the connection closes.
         Cut,
         Status(u16),
+        /// Reads the request, never answers.
+        Silent,
     }
 
     /// One HTTP/1.1 server on loopback answering request n with replies[min(n, last)].
@@ -1006,6 +1057,10 @@ mod tests {
                         }
                     }
                     let body = vec![b'x'; BODY_LEN];
+                    if let Reply::Silent = reply {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        return;
+                    }
                     if let Reply::Status(code) = reply {
                         let head = format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         let _ = sock.write_all(head.as_bytes()).await;
@@ -1032,7 +1087,7 @@ mod tests {
                             let _ = sock.write_all(&body[..BODY_LEN / 2]).await;
                             let _ = sock.flush().await;
                         }
-                        Reply::Status(_) => unreachable!(),
+                        Reply::Status(_) | Reply::Silent => unreachable!(),
                     }
                 });
             }
@@ -1068,7 +1123,6 @@ mod tests {
         let (url, count) = serve(vec![Reply::Stall(Duration::from_secs(3))]).await;
         let e = fetch_with(&client(), true, &url, 2, QUICK).await.unwrap_err();
         assert!(e.chain().any(|c| c.is::<Stalled>()), "{e:#}");
-        assert!(retryable(&e));
         assert_eq!(count.load(Ordering::SeqCst), 2);
         let why = explain(&e, "proto.bar");
         assert!(why.starts_with("proto.bar is answering too slowly"), "{why}");
@@ -1087,7 +1141,6 @@ mod tests {
     async fn a_cut_body_is_reported_as_the_connection_breaking() {
         let (url, _) = serve(vec![Reply::Cut]).await;
         let e = fetch_with(&client(), true, &url, 1, QUICK).await.unwrap_err();
-        assert!(retryable(&e), "{e:#}");
         let why = explain(&e, "proto.bar");
         assert!(why.starts_with("the connection to proto.bar broke off"), "{why}");
     }
@@ -1096,19 +1149,30 @@ mod tests {
     async fn a_missing_feed_is_not_retried() {
         let (url, count) = serve(vec![Reply::Status(404)]).await;
         let e = fetch_with(&client(), true, &url, 3, QUICK).await.unwrap_err();
-        assert!(!retryable(&e));
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert!(explain(&e, "proto.bar").starts_with("proto.bar answered HTTP 404"));
     }
 
     #[tokio::test]
-    async fn nothing_listening_is_a_connect_failure() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/update.json", listener.local_addr().unwrap());
-        drop(listener);
-        let e = fetch_with(&client(), true, &url, 1, QUICK).await.unwrap_err();
-        assert!(retryable(&e));
+    async fn nothing_listening_is_one_connect_failure() {
+        // Port 1 (tcpmux) has no listener here; a freed ephemeral port could be reused by a
+        // parallel test's server. Offline play must not wait for retries.
+        let e = fetch_with(&client(), true, "http://127.0.0.1:1/update.json", 3, QUICK)
+            .await
+            .unwrap_err();
+        assert!(!format!("{e:#}").contains("attempts"), "{e:#}");
         assert!(explain(&e, "proto.bar").starts_with("could not connect to proto.bar"));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_is_not_retried() {
+        let (url, count) = serve(vec![Reply::Silent]).await;
+        let limits = Limits { headers: Duration::from_millis(300), ..QUICK };
+        let t = Instant::now();
+        let e = fetch_with(&client(), true, &url, 3, limits).await.unwrap_err();
+        assert!(t.elapsed() < Duration::from_secs(3));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(explain(&e, "proto.bar").starts_with("proto.bar is answering too slowly"));
     }
 
     #[tokio::test]

@@ -18,7 +18,7 @@ name = "quakers_launcher"
 path = "src/lib.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time", "net"] }
 # rustls + ring + bundled webpki roots. Deliberately NOT the default native-tls: that means
 # schannel on Windows but OpenSSL on Linux, which would (a) need libssl-dev to build and
 # (b) tie the shipped binary to the tester's system libssl.so.3 — the exact thing that makes
