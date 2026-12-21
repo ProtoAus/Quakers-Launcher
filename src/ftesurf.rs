@@ -2,10 +2,14 @@
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use quakers_launcher::{
-    download, ftesurf_migrate as migrate, ftesurf_ui as ui, ftesurf_update as u,
-    ftesurf_update::Identity,
+    download, ftesurf_folder as folder, ftesurf_migrate as migrate, ftesurf_ui as ui,
+    ftesurf_update as u, ftesurf_update::Identity,
 };
-use std::{fs, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 #[derive(Parser)]
 #[command(
@@ -90,34 +94,266 @@ async fn main() {
     }
 }
 
-async fn fetch(client: &reqwest::Client, args: &Args, url: &str) -> Result<String> {
-    let url = reqwest::Url::parse(url)?;
-    ensure!(
-        url.scheme() == "https"
-            || (args.allow_insecure
-                && url.scheme() == "http"
-                && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))),
-        "manifest must use HTTPS (test HTTP is loopback only)"
-    );
-    let mut r = client
+/// P2558: the feed is ~280 KB and grows every release. The old 8 s limit on the whole request
+/// cut slow or distant connections off mid-body, which reqwest reports only as "error decoding
+/// response body" (players saw "Update service unavailable"). An attempt now fails when nothing
+/// arrives for FEED_STALL or the whole takes FEED_TOTAL; network failures are retried.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// The whole request, body included.
+    total: Duration,
+    /// Until the response headers.
+    headers: Duration,
+    /// Between body chunks.
+    stall: Duration,
+    /// Before attempt n+1: n times this.
+    backoff: Duration,
+}
+const FEED: Limits = Limits {
+    total: Duration::from_secs(90),
+    headers: Duration::from_secs(30),
+    stall: Duration::from_secs(20),
+    backoff: Duration::from_secs(2),
+};
+const FEED_ATTEMPTS: u32 = 3;
+
+#[derive(Debug)]
+struct Stalled(Duration);
+impl std::fmt::Display for Stalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no data for {} s", self.0.as_secs())
+    }
+}
+impl std::error::Error for Stalled {}
+
+fn reqwest_errors(e: &anyhow::Error) -> impl Iterator<Item = &reqwest::Error> {
+    e.chain().filter_map(|c| c.downcast_ref::<reqwest::Error>())
+}
+
+/// The network or the server's load, not the feed itself: another attempt may succeed.
+fn retryable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<Stalled>())
+        || reqwest_errors(e).any(|r| match r.status() {
+            Some(s) => s.is_server_error() || matches!(s.as_u16(), 408 | 429),
+            None => !r.is_builder(),
+        })
+}
+
+/// What the player reads when the feed cannot be read: the cause in words, then the details.
+fn explain(e: &anyhow::Error, host: &str) -> String {
+    let why = if e.chain().any(|c| c.is::<Stalled>()) || reqwest_errors(e).any(|r| r.is_timeout())
+    {
+        format!("{host} is answering too slowly from here")
+    } else if reqwest_errors(e).any(|r| r.is_connect()) {
+        format!("could not connect to {host}")
+    } else if let Some(s) = reqwest_errors(e).find_map(|r| r.status()) {
+        format!("{host} answered HTTP {}", s.as_u16())
+    } else if reqwest_errors(e).next().is_some() {
+        format!("the connection to {host} broke off")
+    } else {
+        format!("{host} sent something unexpected")
+    };
+    format!("{why} ({e:#})")
+}
+
+async fn fetch_once(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    limits: Limits,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> Result<String> {
+    let send = client
         .get(url)
-        .timeout(Duration::from_secs(8))
+        .timeout(limits.total)
         .header("Cache-Control", "no-cache")
-        .send()
-        .await?
+        .send();
+    let mut r = tokio::time::timeout(limits.headers, send)
+        .await
+        .map_err(|_| Stalled(limits.headers))??
         .error_for_status()?;
-    if let Some(n) = r.content_length() {
+    let total = r.content_length();
+    if let Some(n) = total {
         ensure!(n <= u::MAX_FEED as u64, "manifest too large");
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = r.chunk().await? {
+    loop {
+        let chunk = tokio::time::timeout(limits.stall, r.chunk())
+            .await
+            .map_err(|_| Stalled(limits.stall))??;
+        let Some(chunk) = chunk else { break };
         ensure!(
             bytes.len() + chunk.len() <= u::MAX_FEED,
             "manifest too large"
         );
         bytes.extend_from_slice(&chunk);
+        progress(bytes.len() as u64, total);
     }
     String::from_utf8(bytes).context("manifest is not UTF-8")
+}
+
+/// Reads a signed feed's bytes (verification is the caller's), retrying network failures.
+async fn fetch(client: &reqwest::Client, args: &Args, url: &str, attempts: u32) -> Result<String> {
+    fetch_with(client, args.allow_insecure, url, attempts, FEED).await
+}
+
+async fn fetch_with(
+    client: &reqwest::Client,
+    allow_insecure: bool,
+    url: &str,
+    attempts: u32,
+    limits: Limits,
+) -> Result<String> {
+    let url = reqwest::Url::parse(url)?;
+    ensure!(
+        url.scheme() == "https"
+            || (allow_insecure
+                && url.scheme() == "http"
+                && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))),
+        "manifest must use HTTPS (test HTTP is loopback only)"
+    );
+    let host = url.host_str().unwrap_or("the update server").to_string();
+    let mut attempt = 1;
+    loop {
+        let started = Instant::now();
+        let mut shown = started;
+        let result = fetch_once(client, url.clone(), limits, |got, total| {
+            // A fast connection never sees this; a slow one sees that it is moving.
+            if shown.elapsed() >= Duration::from_millis(500) {
+                shown = Instant::now();
+                let _ = ui::message(
+                    "Checking for updates\u{2026}",
+                    &format!(
+                        "Reading the release list from {host}: {}{}",
+                        ui::human(got),
+                        total.map_or(String::new(), |t| format!(" of {}", ui::human(t)))
+                    ),
+                );
+            }
+        })
+        .await;
+        match result {
+            Ok(text) => return Ok(text),
+            Err(e) if attempt < attempts && retryable(&e) => {
+                ui::message(
+                    "Checking for updates\u{2026}",
+                    &format!(
+                        "{}.\nTrying again ({} of {attempts})\u{2026}",
+                        explain(&e, &host),
+                        attempt + 1
+                    ),
+                )?;
+                tokio::time::sleep(limits.backoff * attempt).await;
+                attempt += 1;
+            }
+            Err(e) if attempt > 1 => return Err(e.context(format!("{attempt} attempts"))),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// P2558: the folder the launcher works in, and what the player said about it.
+struct Pick {
+    root: PathBuf,
+    /// The player chose to install into a folder with no install: the first-run download
+    /// question ("Download World of Surf?") was answered by that choice.
+    approved: bool,
+    /// The folder came from the question, so it is remembered and given a launcher.
+    asked: bool,
+}
+
+/// P2558: --dir, an automated start and a launcher that sits in an install use the launcher's
+/// folder, as always. Otherwise the player sees where the game would go (the remembered install,
+/// else the launcher's folder) and may choose another. None: cancelled.
+fn pick_root(a: &Args) -> Result<Option<Pick>> {
+    let here = std::env::current_exe()?
+        .parent()
+        .context("launcher location")?
+        .to_path_buf();
+    if let Some(dir) = &a.dir {
+        return Ok(Some(Pick { root: dir.clone(), approved: false, asked: false }));
+    }
+    if a.yes || a.wait_for_game || !ui::interactive(false) || folder::is_install(&here)? {
+        return Ok(Some(Pick { root: here, approved: false, asked: false }));
+    }
+    let config = folder::config_dir();
+    let mut proposal = folder::remembered(config.as_deref()).unwrap_or_else(|| here.clone());
+    let mut problem = String::new();
+    const OTHER: &str = "Choose another folder\u{2026}";
+    loop {
+        let shown = folder::show(&proposal);
+        ui::update_info(|i| {
+            i.folder = shown.clone();
+            i.installed.clear();
+            i.latest.clear();
+        });
+        let kind = folder::kind(&proposal);
+        let (title, note, first) = match &kind {
+            Ok(folder::Kind::Install) => (
+                "World of Surf is installed here",
+                "Checks for updates and plays this install.".to_string(),
+                "Use this install",
+            ),
+            Ok(folder::Kind::Missing) => (
+                "Install World of Surf here?",
+                "The folder will be created.".to_string(),
+                "Install here",
+            ),
+            Ok(folder::Kind::Empty) => ("Install World of Surf here?", String::new(), "Install here"),
+            Ok(folder::Kind::Other(_)) => (
+                "Install World of Surf here?",
+                "This folder already holds other files; the game's files go beside them. Choose an empty folder to keep them apart.".to_string(),
+                "Install here",
+            ),
+            Err(e) => ("Choose a folder for World of Surf", format!("{e:#}"), ""),
+        };
+        let mut detail = shown.clone();
+        for line in [note.as_str(), problem.as_str()] {
+            if !line.is_empty() {
+                detail.push('\n');
+                detail.push_str(line);
+            }
+        }
+        let fresh = !matches!(kind, Ok(folder::Kind::Install));
+        if fresh {
+            detail.push_str("\n\nAutomatic updates; services see your IP.\nproto.bar / dl.proto.bar \u{b7} no files uploaded.");
+        }
+        let mut options = Vec::new();
+        if !first.is_empty() {
+            options.push(first);
+        }
+        options.extend([OTHER, "Cancel"]);
+        match ui::menu(title, &detail, &options, 0)?.map(|i| options[i]) {
+            Some(OTHER) => {
+                let Some(text) = ui::input(
+                    "Where should World of Surf go?",
+                    "Type or paste a full folder path. A folder that does not exist yet is created.",
+                    &shown,
+                )?
+                else {
+                    continue;
+                };
+                match folder::parse(&text, folder::home_dir().as_deref()) {
+                    Ok(p) => {
+                        proposal = p;
+                        problem.clear();
+                    }
+                    Err(e) => problem = format!("{e:#}"),
+                }
+            }
+            Some(choice) if choice == first => {
+                // The install's own path rules (no linked folders) refuse here, not after.
+                let usable = u::checked_path(&proposal, u::LOCK_PATH, u::FRESH_INSTALL)
+                    .and_then(|_| if fresh { folder::prepare(&proposal) } else { Ok(()) });
+                match usable {
+                    Ok(()) => {
+                        return Ok(Some(Pick { root: proposal, approved: fresh, asked: true }))
+                    }
+                    Err(e) => problem = format!("This folder cannot be used: {e:#}"),
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
 }
 
 /// Downloads into staging what is not already there under its signed hash (a staged move, an
@@ -294,12 +530,12 @@ async fn finish_move(
 async fn run(a: &Args) -> Result<()> {
     u::checked_game_args(&a.game_args)?;
     ui::welcome()?;
-    let root = a.dir.clone().unwrap_or(
-        std::env::current_exe()?
-            .parent()
-            .context("launcher location")?
-            .to_path_buf(),
-    );
+    // P2558: the folder is chosen before anything (even the lock) is written in it.
+    let Some(pick) = pick_root(a)? else {
+        ui::message("Cancelled. Nothing was installed.", "")?;
+        return Ok(());
+    };
+    let root = pick.root.clone();
     ensure!(root.is_dir(), "install directory is missing");
     // P1593: the install's identity decides which feed, exe and gamedir every check below accepts.
     let mut id = u::install_identity(&root)?;
@@ -324,6 +560,21 @@ async fn run(a: &Args) -> Result<()> {
         u::install_identity(&root)? == id,
         "the install's game folder changed while waiting for its lock; start the launcher again"
     );
+    if pick.asked && !a.dry_run {
+        // Best effort: neither stops an install or a game.
+        let _ = folder::remember(folder::config_dir().as_deref(), &root);
+        if let Err(e) = folder::place_launcher(&root, &std::env::current_exe()?) {
+            ui::message("Could not put a launcher copy in the game folder.", &format!("{e:#}"))?;
+        }
+    }
+    let have = u::load_state(&root, id)
+        .map(|s| s.version)
+        .unwrap_or_default();
+    ui::update_info(|i| {
+        i.folder = folder::show(&root);
+        i.installed = if have.is_empty() { "none".into() } else { have.clone() };
+        i.latest.clear();
+    });
     // A source checkout must never be repaired back to the public release.
     let development = root.join(".git").try_exists()?;
     let journal = u::checked_path(&root, migrate::JOURNAL, id)?.exists();
@@ -395,6 +646,13 @@ async fn run(a: &Args) -> Result<()> {
         true
     } else if a.offline {
         false
+    } else if pick.approved {
+        // P2558: "Install here" answered the first-run download question.
+        install_approved = !installed;
+        if !a.dry_run {
+            u::write_meta(&root, "consent", b"1\n", id)?;
+        }
+        true
     } else if consent.exists() && (installed || fs::read_to_string(&consent)?.trim() == "1") {
         fs::read_to_string(&consent)?.trim() == "1"
     } else {
@@ -419,11 +677,17 @@ async fn run(a: &Args) -> Result<()> {
     };
     ensure!(!ingame_pending || (enabled && !a.offline), "unfinished in-game update: enable updates so the launcher can verify and repair the complete signed release");
     let mut launch_manifest = None;
+    ui::update_info(|i| {
+        i.latest = if development {
+            "not checked (development checkout)".into()
+        } else if !enabled || a.offline {
+            "not checked (updates off)".into()
+        } else {
+            "checking\u{2026}".into()
+        }
+    });
     let client = if enabled && !a.offline {
         // P1208: say what is installed before anything is fetched.
-        let have = u::load_state(&root, id)
-            .map(|s| s.version)
-            .unwrap_or_default();
         ui::message(
             "Checking for updates…",
             &if have.is_empty() {
@@ -435,7 +699,8 @@ async fn run(a: &Args) -> Result<()> {
         Some(
             reqwest::Client::builder()
                 .user_agent("FTESurf-Launcher/0.1")
-                .connect_timeout(Duration::from_secs(4))
+                // P2558: 4 s refused far or lossy links before TLS finished.
+                .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(120))
                 .build()?,
         )
@@ -456,7 +721,7 @@ async fn run(a: &Args) -> Result<()> {
                 .move_manifest_url
                 .as_deref()
                 .unwrap_or(Identity::WorldOfSurf.feed_url());
-            if let Ok(text) = fetch(client, a, url).await {
+            if let Ok(text) = fetch(client, a, url, 1).await {
                 match migrate::offer(
                     &text,
                     u::PUBLIC_KEY,
@@ -531,16 +796,12 @@ async fn run(a: &Args) -> Result<()> {
         launch_manifest = Some(m);
     }
     if let Some(client) = client.as_ref().filter(|_| launch_manifest.is_none()) {
-        match fetch(
-            client,
-            a,
-            a.manifest_url.as_deref().unwrap_or(id.feed_url()),
-        )
-        .await
-        {
+        let url = a.manifest_url.as_deref().unwrap_or(id.feed_url());
+        match fetch(client, a, url, FEED_ATTEMPTS).await {
             Ok(envelope) => {
                 // Bad signatures/formats do NOT fall back and launch as if this were a network outage.
                 let m = u::decode(&envelope, u::PUBLIC_KEY, a.allow_insecure, id)?;
+                ui::update_info(|i| i.latest = m.version.clone());
                 let old = u::load_state(&root, id)?;
                 let from = old.version.clone(); // P1208: empty for a fresh or adopted install
                 let change = if from.is_empty() || from == m.version {
@@ -620,16 +881,23 @@ async fn run(a: &Args) -> Result<()> {
                     },
                     "",
                 )?;
+                ui::update_info(|i| i.installed = m.version.clone());
                 launch_manifest = Some(m);
             }
             Err(e) => {
-                ensure!(!ingame_pending, "cannot repair the unfinished in-game update while the update service is unavailable");
+                let host = reqwest::Url::parse(url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| "the update server".into());
+                let why = explain(&e, &host);
+                ui::update_info(|i| i.latest = "unavailable".into());
+                ensure!(!ingame_pending, "cannot repair the unfinished in-game update while the update service is unavailable: {why}");
                 ui::message(
-                    "Update service unavailable. Checking the installed copy for offline play…",
-                    &e.to_string(),
+                    "Update service unavailable. Checking the installed copy for offline play\u{2026}",
+                    &why,
                 )?;
                 let cached = u::checked_path(&root, ".ftesurf-updater/installed.json", id)?;
-                ensure!(cached.is_file(), "no verified installation is cached yet; --offline explicitly starts an existing archive installation");
+                ensure!(cached.is_file(), "World of Surf could not be downloaded: {why}.\nCheck your connection and start the launcher again. (An install unpacked from the 7z archive starts with --offline.)");
                 let mut m = u::decode(
                     &fs::read_to_string(cached)?,
                     u::PUBLIC_KEY,
@@ -690,4 +958,168 @@ async fn run(a: &Args) -> Result<()> {
         ensure!(status.success(), "game exited with {status}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    const BODY_LEN: usize = 6000;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Reply {
+        /// The body in 10 pieces, `gap` apart.
+        Trickle(Duration),
+        /// Half the body, then nothing for `wait`.
+        Stall(Duration),
+        /// Half the body, then the connection closes.
+        Cut,
+        Status(u16),
+    }
+
+    /// One HTTP/1.1 server on loopback answering request n with replies[min(n, last)].
+    async fn serve(replies: Vec<Reply>) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/update.json", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                let reply = replies[n.min(replies.len() - 1)];
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let mut got = Vec::new();
+                    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(k) => got.extend_from_slice(&buf[..k]),
+                        }
+                    }
+                    let body = vec![b'x'; BODY_LEN];
+                    if let Reply::Status(code) = reply {
+                        let head = format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        return;
+                    }
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY_LEN}\r\nConnection: close\r\n\r\n");
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    match reply {
+                        Reply::Trickle(gap) => {
+                            for piece in body.chunks(BODY_LEN / 10) {
+                                tokio::time::sleep(gap).await;
+                                if sock.write_all(piece).await.is_err() {
+                                    return;
+                                }
+                                let _ = sock.flush().await;
+                            }
+                        }
+                        Reply::Stall(wait) => {
+                            let _ = sock.write_all(&body[..BODY_LEN / 2]).await;
+                            let _ = sock.flush().await;
+                            tokio::time::sleep(wait).await;
+                        }
+                        Reply::Cut => {
+                            let _ = sock.write_all(&body[..BODY_LEN / 2]).await;
+                            let _ = sock.flush().await;
+                        }
+                        Reply::Status(_) => unreachable!(),
+                    }
+                });
+            }
+        });
+        (url, count)
+    }
+
+    const QUICK: Limits = Limits {
+        total: Duration::from_secs(10),
+        headers: Duration::from_secs(5),
+        stall: Duration::from_millis(400),
+        backoff: Duration::from_millis(10),
+    };
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_slow_steady_feed_is_read_whole() {
+        // 2 s in all: four times the stall limit, yet no gap reaches it (the old fixed 8 s cap on
+        // a 280 KB feed failed exactly this way on slow links).
+        let (url, count) = serve(vec![Reply::Trickle(Duration::from_millis(200))]).await;
+        let t = Instant::now();
+        let text = fetch_with(&client(), true, &url, 1, QUICK).await.unwrap();
+        assert_eq!(text.len(), BODY_LEN);
+        assert!(t.elapsed() >= Duration::from_millis(1800));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stall_is_named_and_retried() {
+        let (url, count) = serve(vec![Reply::Stall(Duration::from_secs(3))]).await;
+        let e = fetch_with(&client(), true, &url, 2, QUICK).await.unwrap_err();
+        assert!(e.chain().any(|c| c.is::<Stalled>()), "{e:#}");
+        assert!(retryable(&e));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        let why = explain(&e, "proto.bar");
+        assert!(why.starts_with("proto.bar is answering too slowly"), "{why}");
+        assert!(why.contains("2 attempts"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_cut_connection_is_retried_until_it_reads() {
+        let (url, count) = serve(vec![Reply::Cut, Reply::Status(503), Reply::Trickle(Duration::ZERO)]).await;
+        let text = fetch_with(&client(), true, &url, 3, QUICK).await.unwrap();
+        assert_eq!(text.len(), BODY_LEN);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_cut_body_is_reported_as_the_connection_breaking() {
+        let (url, _) = serve(vec![Reply::Cut]).await;
+        let e = fetch_with(&client(), true, &url, 1, QUICK).await.unwrap_err();
+        assert!(retryable(&e), "{e:#}");
+        let why = explain(&e, "proto.bar");
+        assert!(why.starts_with("the connection to proto.bar broke off"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_feed_is_not_retried() {
+        let (url, count) = serve(vec![Reply::Status(404)]).await;
+        let e = fetch_with(&client(), true, &url, 3, QUICK).await.unwrap_err();
+        assert!(!retryable(&e));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(explain(&e, "proto.bar").starts_with("proto.bar answered HTTP 404"));
+    }
+
+    #[tokio::test]
+    async fn nothing_listening_is_a_connect_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/update.json", listener.local_addr().unwrap());
+        drop(listener);
+        let e = fetch_with(&client(), true, &url, 1, QUICK).await.unwrap_err();
+        assert!(retryable(&e));
+        assert!(explain(&e, "proto.bar").starts_with("could not connect to proto.bar"));
+    }
+
+    #[tokio::test]
+    async fn plain_http_needs_the_harness_flag_and_loopback() {
+        let e = fetch_with(&client(), false, "http://127.0.0.1:9/update.json", 3, QUICK)
+            .await
+            .unwrap_err();
+        assert!(format!("{e}").contains("HTTPS"));
+        let e = fetch_with(&client(), true, "http://example.invalid/update.json", 3, QUICK)
+            .await
+            .unwrap_err();
+        assert!(format!("{e}").contains("HTTPS"));
+    }
 }

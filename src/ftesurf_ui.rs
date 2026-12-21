@@ -40,6 +40,93 @@ const LOGO: [&str; 6] = [
     "╚══════╝ ╚═════╝ ╚═╝  ╚═╝╚═╝     ",
 ];
 
+/// P2558: where the game is and which releases are in play, under every screen.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Info {
+    pub folder: String,
+    /// "none" for a fresh install, empty while unknown.
+    pub installed: String,
+    /// "checking…", a version, or "unavailable".
+    pub latest: String,
+}
+
+/// Shortens the middle of a long path so its drive and last folders stay readable.
+fn fit(text: &str, width: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= width {
+        return text.into();
+    }
+    if width < 2 {
+        return chars[..width].iter().collect();
+    }
+    let tail = (width - 1) * 2 / 3;
+    let head = width - 1 - tail;
+    chars[..head]
+        .iter()
+        .chain(std::iter::once(&'\u{2026}'))
+        .chain(chars[chars.len() - tail..].iter())
+        .collect()
+}
+
+fn info_lines(info: &Info, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !info.folder.is_empty() {
+        let label = "Folder: ";
+        lines.push(format!(
+            "{label}{}",
+            fit(&info.folder, width.saturating_sub(label.len()))
+        ));
+    }
+    let mut parts = Vec::new();
+    if !info.installed.is_empty() {
+        parts.push(format!("Installed: {}", info.installed));
+    }
+    if !info.latest.is_empty() {
+        parts.push(format!("Latest: {}", info.latest));
+    }
+    if !parts.is_empty() {
+        parts.push(format!("Launcher: {}", env!("CARGO_PKG_VERSION")));
+        let mut line = parts.join("  \u{b7}  ");
+        if line.chars().count() > width {
+            parts.pop();
+            line = parts.join("  \u{b7}  ");
+        }
+        lines.push(fit(&line, width));
+    }
+    lines
+}
+
+/// Rows a centered, word-wrapped paragraph takes (ratatui's greedy wrap, estimated).
+fn wrap_rows(text: &str, width: u16) -> u16 {
+    if width == 0 || text.is_empty() {
+        return 0;
+    }
+    let w = width as usize;
+    let rows: usize = text
+        .split('\n')
+        .map(|line| {
+            let (mut rows, mut col) = (1usize, 0usize);
+            for (i, word) in line.split(' ').enumerate() {
+                let len = word.chars().count();
+                if i == 0 || col == 0 {
+                    col = len;
+                } else if col + 1 + len <= w {
+                    col += 1 + len;
+                } else {
+                    rows += 1;
+                    col = len;
+                }
+                while col > w {
+                    rows += 1;
+                    col -= w;
+                }
+            }
+            rows
+        })
+        .sum();
+    rows.min(u16::MAX as usize) as u16
+}
+
 pub fn interactive(assume_yes: bool) -> bool {
     !assume_yes && io::stdin().is_terminal() && io::stdout().is_terminal()
 }
@@ -105,7 +192,7 @@ fn row(body: Rect, offset: u16, height: u16) -> Rect {
     Rect::new(body.x, body.y.saturating_add(offset), body.width, height).intersection(body)
 }
 
-fn base(f: &mut Frame, tick: usize, hint: &str) -> Rect {
+fn base(f: &mut Frame, tick: usize, hint: &str, info: &Info) -> Rect {
     let area = f.area();
     f.render_widget(
         Block::default().style(Style::new().bg(BLACK).fg(WHITE)),
@@ -123,16 +210,35 @@ fn base(f: &mut Frame, tick: usize, hint: &str) -> Rect {
     let y = (top + header + 1).min(area.height);
     let footer = u16::from(area.height >= 18);
     let width = area.width.saturating_sub(4).min(68);
+    // P2558: folder and versions sit just above the key hint, with a blank row above them.
+    let lines = if area.height >= 20 {
+        info_lines(info, area.width.saturating_sub(4) as usize)
+    } else {
+        Vec::new()
+    };
+    let info_rows = lines.len() as u16;
+    let reserved = footer + info_rows + u16::from(info_rows > 0);
     let body = Rect::new(
         area.x + (area.width - width) / 2,
         area.y + y,
         width,
-        area.height.saturating_sub(y + footer),
+        area.height.saturating_sub(y + reserved),
     );
     if footer != 0 {
         f.render_widget(
             Paragraph::new(hint).fg(DIM).centered(),
             Rect::new(area.x, area.bottom() - 1, area.width, 1),
+        );
+    }
+    for (i, line) in lines.iter().enumerate() {
+        f.render_widget(
+            Paragraph::new(line.as_str()).fg(DIM).centered(),
+            Rect::new(
+                area.x,
+                area.bottom() - footer - info_rows + i as u16,
+                area.width,
+                1,
+            ),
         );
     }
     body
@@ -191,7 +297,14 @@ fn download_title(h: &Header, width: u16) -> String {
     if full.chars().count() <= width as usize { full } else { plain }
 }
 
-fn draw_download(f: &mut Frame, p: &Progress, rate: &Rate, tick: usize, preview: bool) {
+fn draw_download(
+    f: &mut Frame,
+    p: &Progress,
+    rate: &Rate,
+    tick: usize,
+    preview: bool,
+    info: &Info,
+) {
     let body = base(
         f,
         tick,
@@ -206,6 +319,7 @@ fn draw_download(f: &mut Frame, p: &Progress, rate: &Rate, tick: usize, preview:
         } else {
             "[ Esc ] Cancel · Downloaded = this session"
         },
+        info,
     );
     f.render_widget(
         Paragraph::new(download_title(&p.header, body.width))
@@ -289,11 +403,11 @@ fn draw_download(f: &mut Frame, p: &Progress, rate: &Rate, tick: usize, preview:
     }
 }
 
-fn draw_status(f: &mut Frame, title: &str, detail: &str, tick: usize) {
-    draw_notice(f, title, detail, tick, "");
+fn draw_status(f: &mut Frame, title: &str, detail: &str, tick: usize, info: &Info) {
+    draw_notice(f, title, detail, tick, "", info);
 }
-fn draw_notice(f: &mut Frame, title: &str, detail: &str, tick: usize, hint: &str) {
-    let body = base(f, tick, hint);
+fn draw_notice(f: &mut Frame, title: &str, detail: &str, tick: usize, hint: &str, info: &Info) {
+    let body = base(f, tick, hint, info);
     f.render_widget(
         Paragraph::new(title).centered().wrap(Wrap { trim: false }),
         row(body, 0, 2),
@@ -306,13 +420,13 @@ fn draw_notice(f: &mut Frame, title: &str, detail: &str, tick: usize, hint: &str
         row(body, 3, body.height.saturating_sub(3).min(8)),
     );
 }
-fn draw_choice(f: &mut Frame, question: &str, detail: &str, yes: bool, tick: usize) {
+fn draw_choice(f: &mut Frame, question: &str, detail: &str, yes: bool, tick: usize, info: &Info) {
     let hint = if f.area().width < 50 {
         "[ ↑↓ ] Choose  [ Enter ] Confirm"
     } else {
         "[ ↑ / ↓ ] Choose   [ Enter ] Confirm   [ Esc ] No"
     };
-    let body = base(f, tick, hint);
+    let body = base(f, tick, hint, info);
     let question_rows = if body.width == 0 {
         1
     } else {
@@ -353,6 +467,109 @@ fn draw_choice(f: &mut Frame, question: &str, detail: &str, yes: bool, tick: usi
     }
 }
 
+/// P2558: more than Yes/No (the install folder question).
+fn draw_menu(
+    f: &mut Frame,
+    title: &str,
+    detail: &str,
+    options: &[String],
+    selected: usize,
+    tick: usize,
+    info: &Info,
+) {
+    let hint = if f.area().width < 50 {
+        "[ ↑↓ ] Choose  [ Enter ] Confirm"
+    } else {
+        "[ ↑ / ↓ ] Choose   [ Enter ] Confirm   [ Esc ] Cancel"
+    };
+    let body = base(f, tick, hint, info);
+    let n = options.len() as u16;
+    let title_rows = wrap_rows(title, body.width).clamp(1, 2);
+    let detail_rows =
+        wrap_rows(detail, body.width).min(body.height.saturating_sub(title_rows + n + 1));
+    f.render_widget(
+        Paragraph::new(title).centered().wrap(Wrap { trim: false }),
+        row(body, 0, title_rows),
+    );
+    if detail_rows > 0 {
+        f.render_widget(
+            Paragraph::new(detail)
+                .fg(DIM)
+                .centered()
+                .wrap(Wrap { trim: false }),
+            row(body, title_rows, detail_rows),
+        );
+    }
+    let y = title_rows + detail_rows + u16::from(body.height > title_rows + detail_rows + n);
+    for (i, label) in options.iter().enumerate() {
+        let on = i == selected;
+        f.render_widget(
+            Paragraph::new(format!("{} {label}", if on { "›" } else { " " }))
+                .fg(if on { CYAN } else { DIM })
+                .centered(),
+            row(body, y + i as u16, 1),
+        );
+    }
+}
+
+/// P2558: one editable line (the install folder). The cursor cell is drawn inverted; a long
+/// value scrolls so the cursor stays in view.
+fn draw_input(
+    f: &mut Frame,
+    title: &str,
+    detail: &str,
+    value: &[char],
+    cursor: usize,
+    tick: usize,
+    info: &Info,
+) {
+    let hint = if f.area().width < 60 {
+        "[ Enter ] OK  [ Esc ] Back"
+    } else {
+        "[ Enter ] Use this folder   [ Esc ] Back   [ Ctrl+U ] Clear"
+    };
+    let body = base(f, tick, hint, info);
+    let title_rows = wrap_rows(title, body.width).clamp(1, 2);
+    let detail_rows = wrap_rows(detail, body.width).min(body.height.saturating_sub(title_rows + 3));
+    f.render_widget(
+        Paragraph::new(title).centered().wrap(Wrap { trim: false }),
+        row(body, 0, title_rows),
+    );
+    if detail_rows > 0 {
+        f.render_widget(
+            Paragraph::new(detail)
+                .fg(DIM)
+                .centered()
+                .wrap(Wrap { trim: false }),
+            row(body, title_rows, detail_rows),
+        );
+    }
+    let y = title_rows + detail_rows + u16::from(body.height > title_rows + detail_rows + 2);
+    let inner = (body.width as usize).saturating_sub(2);
+    if inner == 0 {
+        return;
+    }
+    let cursor = cursor.min(value.len());
+    let start = (cursor + 1).saturating_sub(inner);
+    let end = value.len().min(start + inner);
+    let before: String = value[start..cursor].iter().collect();
+    let at: String = value.get(cursor).map_or(" ".into(), |c| c.to_string());
+    let after: String = value[(cursor + 1).min(end)..end].iter().collect();
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("› ", Style::new().fg(CYAN)),
+            Span::styled(before, Style::new().fg(WHITE)),
+            Span::styled(at, Style::new().fg(BLACK).bg(CYAN)),
+            Span::styled(after, Style::new().fg(WHITE)),
+        ])),
+        row(body, y, 1),
+    );
+    f.render_widget(
+        Paragraph::new("\u{2500}".repeat(body.width as usize)).fg(DIM),
+        row(body, y + 1, 1),
+    );
+}
+
 fn decision(key: KeyEvent) -> Option<bool> {
     if key.kind != KeyEventKind::Press {
         return None;
@@ -382,6 +599,75 @@ fn choice_key(key: KeyEvent, yes: &mut bool) -> Option<bool> {
     }
 }
 
+/// Some(Some(i)) chooses option i, Some(None) cancels, None keeps the menu open.
+fn menu_key(key: KeyEvent, selected: &mut usize, n: usize) -> Option<Option<usize>> {
+    if key.kind != KeyEventKind::Press || n == 0 {
+        return None;
+    }
+    match key.code {
+        KeyCode::Up => {
+            *selected = selected.saturating_sub(1);
+            None
+        }
+        KeyCode::Down => {
+            *selected = (*selected + 1).min(n - 1);
+            None
+        }
+        KeyCode::Enter => Some(Some(*selected)),
+        KeyCode::Char(d @ '1'..='9') if (d as usize - '0' as usize) <= n => {
+            Some(Some(d as usize - '1' as usize))
+        }
+        KeyCode::Esc | KeyCode::Char('q' | 'Q') => Some(None),
+        KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => Some(None),
+        _ => None,
+    }
+}
+
+/// Some(Some(text)) accepts, Some(None) goes back, None keeps editing.
+fn input_key(key: KeyEvent, value: &mut Vec<char>, cursor: &mut usize) -> Option<Option<String>> {
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    *cursor = (*cursor).min(value.len());
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    // AltGr is Ctrl+Alt on Windows: it types \ and other path characters on many layouts.
+    let typed = !ctrl || key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Enter => return Some(Some(value.iter().collect())),
+        KeyCode::Esc => return Some(None),
+        KeyCode::Char('c' | 'C') if !typed => return Some(None),
+        KeyCode::Char('u' | 'U') if !typed => {
+            value.clear();
+            *cursor = 0;
+        }
+        KeyCode::Char(c) if typed && !c.is_control() => {
+            value.insert(*cursor, c);
+            *cursor += 1;
+        }
+        KeyCode::Backspace if *cursor > 0 => {
+            *cursor -= 1;
+            value.remove(*cursor);
+        }
+        KeyCode::Delete if *cursor < value.len() => {
+            value.remove(*cursor);
+        }
+        KeyCode::Left => *cursor = cursor.saturating_sub(1),
+        KeyCode::Right => *cursor = (*cursor + 1).min(value.len()),
+        KeyCode::Home => *cursor = 0,
+        KeyCode::End => *cursor = value.len(),
+        _ => (),
+    }
+    None
+}
+
+fn paste(text: &str, value: &mut Vec<char>, cursor: &mut usize) {
+    *cursor = (*cursor).min(value.len());
+    for c in text.chars().filter(|c| !c.is_control()) {
+        value.insert(*cursor, c);
+        *cursor += 1;
+    }
+}
+
 #[derive(Clone)]
 enum Page {
     Status(String, String),
@@ -392,6 +678,20 @@ enum Page {
         reply: mpsc::Sender<bool>,
     },
     Download(Arc<Progress>, Arc<AtomicBool>),
+    Menu {
+        title: String,
+        detail: String,
+        options: Vec<String>,
+        selected: usize,
+        reply: mpsc::Sender<Option<usize>>,
+    },
+    Input {
+        title: String,
+        detail: String,
+        value: Vec<char>,
+        cursor: usize,
+        reply: mpsc::Sender<Option<String>>,
+    },
     Dismiss {
         title: String,
         detail: String,
@@ -401,6 +701,7 @@ enum Page {
 }
 struct State {
     page: Mutex<Page>,
+    info: Mutex<Info>,
     stop: AtomicBool,
     quit: AtomicBool,
     error: Mutex<Option<String>>,
@@ -449,17 +750,32 @@ fn render_loop(state: &State, ready: mpsc::Sender<Result<()>>) {
             }
             last = now;
             let tick = (start.elapsed().as_millis() / 160) as usize;
+            let info = state.info.lock().unwrap().clone();
             term.draw(|f| match &page {
-                Page::Status(title, detail) => draw_status(f, title, detail, tick),
+                Page::Status(title, detail) => draw_status(f, title, detail, tick, &info),
                 Page::Choice {
                     question,
                     detail,
                     yes,
                     ..
-                } => draw_choice(f, question, detail, *yes, tick),
-                Page::Download(p, _) => draw_download(f, p, &rate, tick, false),
+                } => draw_choice(f, question, detail, *yes, tick, &info),
+                Page::Download(p, _) => draw_download(f, p, &rate, tick, false, &info),
+                Page::Menu {
+                    title,
+                    detail,
+                    options,
+                    selected,
+                    ..
+                } => draw_menu(f, title, detail, options, *selected, tick, &info),
+                Page::Input {
+                    title,
+                    detail,
+                    value,
+                    cursor,
+                    ..
+                } => draw_input(f, title, detail, value, *cursor, tick, &info),
                 Page::Dismiss { title, detail, .. } => {
-                    draw_notice(f, title, detail, tick, "[ Enter / Esc ] Close")
+                    draw_notice(f, title, detail, tick, "[ Enter / Esc ] Close", &info)
                 }
                 Page::Preview(p) => draw_download(
                     f,
@@ -470,14 +786,43 @@ fn render_loop(state: &State, ready: mpsc::Sender<Result<()>>) {
                     },
                     tick,
                     true,
+                    &info,
                 ),
             })?;
             if !event::poll(Duration::from_millis(160))? {
                 continue;
             }
-            if let Event::Key(key) = event::read()? {
+            let event = event::read()?;
+            if let Event::Paste(text) = &event {
+                if let Page::Input { value, cursor, .. } = &mut *state.page.lock().unwrap() {
+                    paste(text, value, cursor);
+                }
+            }
+            if let Event::Key(key) = event {
                 let mut page = state.page.lock().unwrap();
                 match &mut *page {
+                    Page::Menu {
+                        selected,
+                        options,
+                        reply,
+                        ..
+                    } => {
+                        if let Some(answer) = menu_key(key, selected, options.len()) {
+                            reply.send(answer).ok();
+                            *page = Page::Status("One moment…".into(), String::new());
+                        }
+                    }
+                    Page::Input {
+                        value,
+                        cursor,
+                        reply,
+                        ..
+                    } => {
+                        if let Some(answer) = input_key(key, value, cursor) {
+                            reply.send(answer).ok();
+                            *page = Page::Status("One moment…".into(), String::new());
+                        }
+                    }
                     Page::Choice { yes, reply, .. } => {
                         if let Some(answer) = choice_key(key, yes) {
                             reply.send(answer).ok();
@@ -518,6 +863,12 @@ fn render_loop(state: &State, ready: mpsc::Sender<Result<()>>) {
             Page::Choice { reply, .. } | Page::Dismiss { reply, .. } => {
                 reply.send(false).ok();
             }
+            Page::Menu { reply, .. } => {
+                reply.send(None).ok();
+            }
+            Page::Input { reply, .. } => {
+                reply.send(None).ok();
+            }
             Page::Download(_, cancel) => {
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -544,6 +895,7 @@ impl Session {
                 "Preparing World of Surf…".into(),
                 String::new(),
             )),
+            info: Mutex::new(Info::default()),
             stop: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -635,6 +987,65 @@ pub fn choose(question: &str, detail: &str, assume_yes: bool) -> Result<bool> {
 }
 pub fn confirm(question: &str, assume_yes: bool) -> Result<bool> {
     choose(question, "", assume_yes)
+}
+
+/// P2558: the folder and versions shown under every screen. Plain-text runs print nothing.
+pub fn update_info(change: impl FnOnce(&mut Info)) {
+    if let Some(state) = active() {
+        change(&mut state.info.lock().unwrap());
+    }
+}
+
+/// Shows a page that answers once; the render thread replies (or replies None when it fails).
+fn ask<T>(page: impl FnOnce(mpsc::Sender<Option<T>>) -> Page) -> Result<Option<T>> {
+    ensure!(interactive(false), "this question needs an interactive terminal");
+    let own = if active().is_none() {
+        Session::begin()?
+    } else {
+        None
+    };
+    let state = active().context("launcher screen is unavailable")?;
+    ensure!(!state.quit.load(Ordering::Relaxed), "launcher cancelled");
+    let (reply, rx) = mpsc::channel();
+    {
+        let mut current = state.page.lock().unwrap();
+        ensure!(
+            !state.stop.load(Ordering::Relaxed) && state.error.lock().unwrap().is_none(),
+            "launcher display failed"
+        );
+        *current = page(reply);
+    }
+    let answer = rx.recv().context("launcher input failed")?;
+    drop(own);
+    ensure!(
+        state.error.lock().unwrap().is_none(),
+        "launcher display failed"
+    );
+    Ok(answer)
+}
+
+/// P2558: Up/Down picks one of `options`, Enter confirms; Esc answers None.
+pub fn menu(title: &str, detail: &str, options: &[&str], selected: usize) -> Result<Option<usize>> {
+    ask(|reply| Page::Menu {
+        title: title.into(),
+        detail: detail.into(),
+        options: options.iter().map(|o| o.to_string()).collect(),
+        selected: selected.min(options.len().saturating_sub(1)),
+        reply,
+    })
+}
+
+/// P2558: one line of text, starting as `initial`; Esc answers None.
+pub fn input(title: &str, detail: &str, initial: &str) -> Result<Option<String>> {
+    let value: Vec<char> = initial.chars().collect();
+    let cursor = value.len();
+    ask(|reply| Page::Input {
+        title: title.into(),
+        detail: detail.into(),
+        value,
+        cursor,
+        reply,
+    })
 }
 
 pub fn dismiss(title: &str, detail: &str) -> Result<()> {
@@ -745,6 +1156,7 @@ fn render_sample(width: u16, height: u16) -> Buffer {
             },
             0,
             true,
+            &Info::default(),
         )
     })
     .unwrap();
@@ -848,9 +1260,9 @@ mod tests {
                 let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
                 t.draw(|f| {
                     if choice {
-                        draw_choice(f, "Download World of Surf?", "58.1 MiB", true, 0)
+                        draw_choice(f, "Download World of Surf?", "58.1 MiB", true, 0, &Info::default())
                     } else {
-                        draw_status(f, "Checking…", "", 0)
+                        draw_status(f, "Checking…", "", 0, &Info::default())
                     }
                 })
                 .unwrap();
@@ -912,7 +1324,7 @@ mod tests {
         let p = sample();
         p.done_bytes.store(p.total_bytes * 4, Ordering::Relaxed);
         let mut t = Terminal::new(TestBackend::new(80, 30)).unwrap();
-        t.draw(|f| draw_download(f, &p, &Rate::default(), 1, false))
+        t.draw(|f| draw_download(f, &p, &Rate::default(), 1, false, &Info::default()))
             .unwrap();
         let s = text(t.backend().buffer());
         assert!(s.contains("50% verified"));
@@ -925,7 +1337,7 @@ mod tests {
         p.worker_start(0, "pending.dat", 100);
         p.worker_set_cur(0, 100);
         let mut t = Terminal::new(TestBackend::new(80, 30)).unwrap();
-        t.draw(|f| draw_download(f, &p, &Rate::default(), 0, false))
+        t.draw(|f| draw_download(f, &p, &Rate::default(), 0, false, &Info::default()))
             .unwrap();
         let s = text(t.backend().buffer());
         assert!(s.contains("Downloaded 0.0 B"));
@@ -942,7 +1354,7 @@ mod tests {
             p.verified_bytes
                 .store(p.total_bytes * n as u64 / 120, Ordering::Relaxed);
             let mut t = Terminal::new(TestBackend::new(80, 30)).unwrap();
-            t.draw(|f| draw_download(f, &p, &Rate::default(), 0, false))
+            t.draw(|f| draw_download(f, &p, &Rate::default(), 0, false, &Info::default()))
                 .unwrap();
             let b = t.backend().buffer().clone();
             assert!(text(&b).contains(&format!("{n}/120 files verified")));
@@ -959,7 +1371,7 @@ mod tests {
         let mut previous_progress = None;
         for tick in 0..46 {
             let mut t = Terminal::new(TestBackend::new(80, 30)).unwrap();
-            t.draw(|f| draw_download(f, &p, &Rate::default(), tick, true))
+            t.draw(|f| draw_download(f, &p, &Rate::default(), tick, true, &Info::default()))
                 .unwrap();
             let b = t.backend().buffer();
             let art = &b.content[..880];
@@ -982,7 +1394,7 @@ mod tests {
         p.files_done.store(299, Ordering::Relaxed);
         p.verified_bytes.store(999, Ordering::Relaxed);
         let mut t = Terminal::new(TestBackend::new(80, 30)).unwrap();
-        t.draw(|f| draw_download(f, &p, &Rate::default(), 0, false))
+        t.draw(|f| draw_download(f, &p, &Rate::default(), 0, false, &Info::default()))
             .unwrap();
         let s = text(t.backend().buffer());
         assert!(s.contains("299/300 files verified"));
@@ -991,6 +1403,178 @@ mod tests {
         assert_eq!(percent(300, 300), 100);
         assert_eq!(percent(u64::MAX - 1, u64::MAX), 99);
         assert_eq!(percent(u64::MAX, u64::MAX), 100);
+    }
+    fn info() -> Info {
+        Info {
+            folder: r"C:\Users\jthor\Desktop\WoS".into(),
+            installed: "0.2.2".into(),
+            latest: "0.2.3".into(),
+        }
+    }
+    #[test]
+    fn folder_and_versions_sit_above_the_hint_on_every_page() {
+        for (w, h) in [(120, 30), (80, 24), (60, 20)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| draw_status(f, "Checking for updates…", "", 0, &info()))
+                .unwrap();
+            let s = text(t.backend().buffer());
+            let rows: Vec<&str> = s.lines().collect();
+            assert!(rows[h as usize - 3].contains(r"Folder: C:\Users\jthor\Desktop\WoS"), "{w}x{h}\n{s}");
+            let versions = rows[h as usize - 2];
+            assert!(versions.contains("Installed: 0.2.2"), "{w}x{h}\n{s}");
+            assert!(versions.contains("Latest: 0.2.3"), "{w}x{h}\n{s}");
+            if w >= 80 {
+                assert!(versions.contains(&format!("Launcher: {}", env!("CARGO_PKG_VERSION"))));
+            }
+            // the download page keeps its rows clear of them
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| draw_download(f, &sample(), &Rate::default(), 0, false, &info()))
+                .unwrap();
+            let s = text(t.backend().buffer());
+            assert!(s.contains("Folder: ") && s.contains("60/120 files verified"), "{w}x{h}\n{s}");
+        }
+        // too short for them: nothing drawn, nothing broken
+        let mut t = Terminal::new(TestBackend::new(80, 19)).unwrap();
+        t.draw(|f| draw_status(f, "Checking…", "", 0, &info())).unwrap();
+        assert!(!text(t.backend().buffer()).contains("Folder:"));
+        for (w, h) in [(20, 8), (1, 1), (0, 0)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| draw_status(f, "Checking…", "", 0, &info())).unwrap();
+        }
+        assert!(info_lines(&Info::default(), 80).is_empty());
+    }
+    #[test]
+    fn long_paths_keep_their_ends() {
+        let p = r"C:\Users\someone with a long name\Documents\My Games\World of Surf";
+        let f = fit(p, 30);
+        assert_eq!(f.chars().count(), 30);
+        assert!(f.starts_with(r"C:\Users"), "{f}");
+        assert!(f.ends_with("World of Surf"), "{f}");
+        assert!(f.contains('…'));
+        assert_eq!(fit("short", 30), "short");
+        assert_eq!(fit("abc", 1), "a");
+        assert_eq!(fit("abc", 0), "");
+    }
+    #[test]
+    fn wrap_rows_counts_like_the_paragraph() {
+        assert_eq!(wrap_rows("", 10), 0);
+        assert_eq!(wrap_rows("one two", 10), 1);
+        assert_eq!(wrap_rows("one two three", 10), 2);
+        assert_eq!(wrap_rows("a\n\nb", 10), 3);
+        assert_eq!(wrap_rows(&"x".repeat(25), 10), 3);
+        assert_eq!(wrap_rows("anything", 0), 0);
+    }
+    #[test]
+    fn the_folder_menu_draws_every_option_and_the_path() {
+        let options: Vec<String> = ["Install here", "Choose another folder…", "Cancel"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let detail = "C:\\Users\\jthor\\Downloads\nThis folder already holds other files; the game's files go beside them. Choose an empty folder to keep them apart.\n\nAutomatic updates; services see your IP.\nproto.bar / dl.proto.bar · no files uploaded.";
+        for (w, h) in [(120, 30), (80, 24), (60, 24)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| draw_menu(f, "Install World of Surf here?", detail, &options, 1, 0, &info()))
+                .unwrap();
+            let b = t.backend().buffer();
+            let s = text(b);
+            assert!(s.contains("Install World of Surf here?"), "{w}x{h}\n{s}");
+            assert!(s.contains("  Install here"), "{w}x{h}\n{s}");
+            assert!(s.contains("› Choose another folder…"), "{w}x{h}\n{s}");
+            assert!(s.contains("  Cancel"), "{w}x{h}\n{s}");
+            assert!(b.content.iter().all(|c| c.bg == BLACK));
+            if w >= 80 {
+                assert!(s.contains("Downloads"), "{w}x{h}\n{s}");
+            }
+            save_snapshot(&format!("menu-{w}x{h}.json"), b);
+        }
+    }
+    #[test]
+    fn menu_keys_move_pick_and_cancel() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut sel = 0;
+        assert_eq!(menu_key(key(KeyCode::Up), &mut sel, 3), None);
+        assert_eq!(sel, 0);
+        for _ in 0..5 {
+            menu_key(key(KeyCode::Down), &mut sel, 3);
+        }
+        assert_eq!(sel, 2);
+        assert_eq!(menu_key(key(KeyCode::Enter), &mut sel, 3), Some(Some(2)));
+        assert_eq!(menu_key(key(KeyCode::Char('2')), &mut sel, 3), Some(Some(1)));
+        assert_eq!(menu_key(key(KeyCode::Char('4')), &mut sel, 3), None);
+        assert_eq!(menu_key(key(KeyCode::Esc), &mut sel, 3), Some(None));
+        assert_eq!(
+            menu_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), &mut sel, 3),
+            Some(None)
+        );
+        let release = KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release);
+        assert_eq!(menu_key(release, &mut sel, 3), None);
+        assert_eq!(menu_key(key(KeyCode::Enter), &mut sel, 0), None);
+    }
+    #[test]
+    fn the_folder_field_edits_like_a_text_box() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut v: Vec<char> = r"C:\Games".chars().collect();
+        let mut c = v.len();
+        for ch in r"\WoS".chars() {
+            assert_eq!(input_key(key(KeyCode::Char(ch)), &mut v, &mut c), None);
+        }
+        assert_eq!(v.iter().collect::<String>(), r"C:\Games\WoS");
+        // AltGr (Ctrl+Alt on Windows) types path characters
+        let altgr = KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL | KeyModifiers::ALT);
+        input_key(altgr, &mut v, &mut c);
+        assert_eq!(v.last(), Some(&'\\'));
+        input_key(key(KeyCode::Backspace), &mut v, &mut c);
+        input_key(key(KeyCode::Home), &mut v, &mut c);
+        input_key(key(KeyCode::Delete), &mut v, &mut c);
+        input_key(key(KeyCode::Char('D')), &mut v, &mut c);
+        input_key(key(KeyCode::End), &mut v, &mut c);
+        input_key(key(KeyCode::Left), &mut v, &mut c);
+        input_key(key(KeyCode::Right), &mut v, &mut c);
+        input_key(key(KeyCode::Right), &mut v, &mut c);
+        assert_eq!(c, v.len());
+        assert_eq!(
+            input_key(key(KeyCode::Enter), &mut v, &mut c),
+            Some(Some(r"D:\Games\WoS".into()))
+        );
+        let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        assert_eq!(input_key(ctrl('u'), &mut v, &mut c), None);
+        assert!(v.is_empty() && c == 0);
+        input_key(key(KeyCode::Backspace), &mut v, &mut c);
+        input_key(key(KeyCode::Delete), &mut v, &mut c);
+        assert!(v.is_empty());
+        input_key(ctrl('x'), &mut v, &mut c);
+        assert!(v.is_empty(), "a control chord types nothing");
+        paste("\"E:\\WoS\"\r\n", &mut v, &mut c);
+        assert_eq!(v.iter().collect::<String>(), "\"E:\\WoS\"");
+        assert_eq!(input_key(ctrl('c'), &mut v, &mut c), Some(None));
+        assert_eq!(input_key(key(KeyCode::Esc), &mut v, &mut c), Some(None));
+        let release = KeyEvent::new_with_kind(KeyCode::Char('z'), KeyModifiers::NONE, KeyEventKind::Release);
+        assert_eq!(input_key(release, &mut v, &mut c), None);
+        assert!(!v.contains(&'z'));
+    }
+    #[test]
+    fn the_folder_field_scrolls_to_its_cursor() {
+        let long: Vec<char> = format!(r"C:\{}\End", "Deep\\".repeat(30)).chars().collect();
+        for (w, cursor) in [(80u16, long.len()), (40, long.len()), (40, 0), (40, 20)] {
+            let mut t = Terminal::new(TestBackend::new(w, 24)).unwrap();
+            t.draw(|f| draw_input(f, "Where should World of Surf go?", "Type or paste a full folder path.", &long, cursor, 0, &info()))
+                .unwrap();
+            let b = t.backend().buffer();
+            let s = text(b);
+            assert!(s.contains("Where should World of Surf go?"), "{s}");
+            let inverted: Vec<_> = b.content.iter().filter(|c| c.bg == CYAN).collect();
+            assert_eq!(inverted.len(), 1, "one cursor cell at {w} / {cursor}\n{s}");
+            if cursor == long.len() {
+                assert!(s.contains(r"\End"), "{s}");
+            }
+            if cursor == 0 {
+                assert!(s.contains(r"› C:\Deep"), "{s}");
+            }
+        }
+        for (w, h) in [(20, 8), (3, 20), (1, 1), (0, 0)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| draw_input(f, "Where?", "", &long, 5, 0, &info())).unwrap();
+        }
     }
     #[test]
     fn received_rate_is_not_verified_rate() {
