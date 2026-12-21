@@ -108,6 +108,8 @@ pub fn gamedir_counts(root: &Path, id: Identity) -> Result<bool> {
 
 /// The launcher's durable identity record, outside both gamedirs; qkupdate.c reads it too.
 pub const MARKER: &str = ".ftesurf-updater/identity";
+/// P2558: the lock file every install takes first; checking it checks the install's own path.
+pub const LOCK_PATH: &str = ".ftesurf-updater/install.lock";
 
 /// None when absent. Anything but a regular file holding one identity word and an optional
 /// newline is an error: a damaged marker is refused, never guessed past.
