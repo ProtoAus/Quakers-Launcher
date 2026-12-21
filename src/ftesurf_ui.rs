@@ -11,7 +11,7 @@ use ratatui::{
         terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
     },
     layout::Rect,
-    style::{Color, Style, Stylize},
+    style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
     widgets::{Block, LineGauge, Paragraph, Wrap},
     Frame, Terminal,
@@ -26,7 +26,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const BLACK: Color = Color::Black;
+/// P2558: true black. Color::Black is the terminal palette's "black", which many themes draw grey.
+const BLACK: Color = Color::Rgb(0, 0, 0);
 const CYAN: Color = Color::Rgb(77, 235, 239);
 const PURPLE: Color = Color::Rgb(174, 123, 255);
 const WHITE: Color = Color::Rgb(228, 239, 255);
@@ -68,14 +69,22 @@ fn fit(text: &str, width: usize) -> String {
         .collect()
 }
 
-fn info_lines(info: &Info, width: usize) -> Vec<String> {
+/// P2558: the install folder stands out wherever it is shown.
+fn path_style() -> Style {
+    Style::new().fg(CYAN).add_modifier(Modifier::UNDERLINED)
+}
+
+fn info_lines(info: &Info, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if !info.folder.is_empty() {
         let label = "Folder: ";
-        lines.push(format!(
-            "{label}{}",
-            fit(&info.folder, width.saturating_sub(label.len()))
-        ));
+        lines.push(Line::from(vec![
+            Span::styled(label, Style::new().fg(DIM)),
+            Span::styled(
+                fit(&info.folder, width.saturating_sub(label.len())),
+                path_style(),
+            ),
+        ]));
     }
     let mut parts = Vec::new();
     if !info.installed.is_empty() {
@@ -91,7 +100,7 @@ fn info_lines(info: &Info, width: usize) -> Vec<String> {
             parts.pop();
             line = parts.join("  \u{b7}  ");
         }
-        lines.push(fit(&line, width));
+        lines.push(Line::from(fit(&line, width)).fg(DIM));
     }
     lines
 }
@@ -232,7 +241,7 @@ fn base(f: &mut Frame, tick: usize, hint: &str, info: &Info) -> Rect {
     }
     for (i, line) in lines.iter().enumerate() {
         f.render_widget(
-            Paragraph::new(line.as_str()).fg(DIM).centered(),
+            Paragraph::new(line.clone()).centered(),
             Rect::new(
                 area.x,
                 area.bottom() - footer - info_rows + i as u16,
@@ -468,9 +477,11 @@ fn draw_choice(f: &mut Frame, question: &str, detail: &str, yes: bool, tick: usi
 }
 
 /// P2558: more than Yes/No (the install folder question).
+#[allow(clippy::too_many_arguments)]
 fn draw_menu(
     f: &mut Frame,
     title: &str,
+    path: &str,
     detail: &str,
     options: &[String],
     selected: usize,
@@ -485,22 +496,31 @@ fn draw_menu(
     let body = base(f, tick, hint, info);
     let n = options.len() as u16;
     let title_rows = wrap_rows(title, body.width).clamp(1, 2);
-    let detail_rows =
-        wrap_rows(detail, body.width).min(body.height.saturating_sub(title_rows + n + 1));
+    let path_rows = wrap_rows(path, body.width).min(body.height.saturating_sub(title_rows + n + 1));
+    let top = title_rows + path_rows;
+    let detail_rows = wrap_rows(detail, body.width).min(body.height.saturating_sub(top + n + 1));
     f.render_widget(
         Paragraph::new(title).centered().wrap(Wrap { trim: false }),
         row(body, 0, title_rows),
     );
+    if path_rows > 0 {
+        f.render_widget(
+            Paragraph::new(Line::styled(path.to_string(), path_style()))
+                .centered()
+                .wrap(Wrap { trim: false }),
+            row(body, title_rows, path_rows),
+        );
+    }
     if detail_rows > 0 {
         f.render_widget(
             Paragraph::new(detail)
                 .fg(DIM)
                 .centered()
                 .wrap(Wrap { trim: false }),
-            row(body, title_rows, detail_rows),
+            row(body, top, detail_rows),
         );
     }
-    let y = title_rows + detail_rows + u16::from(body.height > title_rows + detail_rows + n);
+    let y = top + detail_rows + u16::from(body.height > top + detail_rows + n);
     for (i, label) in options.iter().enumerate() {
         let on = i == selected;
         f.render_widget(
@@ -558,9 +578,9 @@ fn draw_input(
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("› ", Style::new().fg(CYAN)),
-            Span::styled(before, Style::new().fg(WHITE)),
+            Span::styled(before, Style::new().fg(CYAN)),
             Span::styled(at, Style::new().fg(BLACK).bg(CYAN)),
-            Span::styled(after, Style::new().fg(WHITE)),
+            Span::styled(after, Style::new().fg(CYAN)),
         ])),
         row(body, y, 1),
     );
@@ -680,6 +700,7 @@ enum Page {
     Download(Arc<Progress>, Arc<AtomicBool>),
     Menu {
         title: String,
+        path: String,
         detail: String,
         options: Vec<String>,
         selected: usize,
@@ -767,11 +788,12 @@ fn render_loop(state: &State, ready: mpsc::Sender<Result<()>>) {
                 // The folder question shows its path itself; its rows go to the consent text.
                 Page::Menu {
                     title,
+                    path,
                     detail,
                     options,
                     selected,
                     ..
-                } => draw_menu(f, title, detail, options, *selected, tick, &Info::default()),
+                } => draw_menu(f, title, path, detail, options, *selected, tick, &Info::default()),
                 Page::Input {
                     title,
                     detail,
@@ -1034,10 +1056,18 @@ fn ask<T>(page: impl FnOnce(mpsc::Sender<Option<T>>) -> Page) -> Result<Option<T
     Ok(answer)
 }
 
-/// P2558: Up/Down picks one of `options`, Enter confirms; Esc answers None.
-pub fn menu(title: &str, detail: &str, options: &[&str], selected: usize) -> Result<Option<usize>> {
+/// P2558: Up/Down picks one of `options`, Enter confirms; Esc answers None. `path` is drawn
+/// under the title in the folder colour.
+pub fn menu(
+    title: &str,
+    path: &str,
+    detail: &str,
+    options: &[&str],
+    selected: usize,
+) -> Result<Option<usize>> {
     ask(|reply| Page::Menu {
         title: title.into(),
+        path: path.into(),
         detail: detail.into(),
         options: options.iter().map(|o| o.to_string()).collect(),
         selected: selected.min(options.len().saturating_sub(1)),
@@ -1430,6 +1460,14 @@ mod tests {
             let s = text(t.backend().buffer());
             let rows: Vec<&str> = s.lines().collect();
             assert!(rows[h as usize - 3].contains(r"Folder: C:\Users\jthor\Desktop\WoS"), "{w}x{h}\n{s}");
+            let b = t.backend().buffer();
+            let marked: String = b
+                .content
+                .iter()
+                .filter(|c| c.modifier.contains(Modifier::UNDERLINED) && c.fg == CYAN)
+                .map(|c| c.symbol())
+                .collect();
+            assert_eq!(marked, r"C:\Users\jthor\Desktop\WoS", "{w}x{h}");
             let versions = rows[h as usize - 2];
             assert!(versions.contains("Installed: 0.2.2"), "{w}x{h}\n{s}");
             assert!(versions.contains("Latest: 0.2.3"), "{w}x{h}\n{s}");
@@ -1480,12 +1518,13 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        // The order the launcher sends: path, privacy (the consent), then the folder's note.
-        let detail = "C:\\Users\\jthor\\Downloads\nAutomatic updates; services see your IP.\nproto.bar / dl.proto.bar · no files uploaded.\nThis folder already holds other files; the game's files go beside them. Choose an empty folder to keep them apart.";
+        // The order the launcher sends: privacy (the consent), then the folder's note.
+        let path = r"C:\Users\jthor\Downloads";
+        let detail = "Automatic updates; services see your IP.\nproto.bar / dl.proto.bar · no files uploaded.\nThis folder already holds other files; the game's files go beside them. Choose an empty folder to keep them apart.";
         for (w, h) in [(120, 30), (80, 24), (80, 20), (60, 24)] {
             let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
             // The render loop draws the folder question without the info lines.
-            t.draw(|f| draw_menu(f, "Install World of Surf here?", detail, &options, 1, 0, &Info::default()))
+            t.draw(|f| draw_menu(f, "Install World of Surf here?", path, detail, &options, 1, 0, &Info::default()))
                 .unwrap();
             let b = t.backend().buffer();
             let s = text(b);
@@ -1496,6 +1535,15 @@ mod tests {
             assert!(b.content.iter().all(|c| c.bg == BLACK));
             if w >= 80 {
                 assert!(s.contains("Downloads"), "{w}x{h}\n{s}");
+                // the folder is cyan and underlined, nothing else on the page is underlined
+                let marked: String = b
+                    .content
+                    .iter()
+                    .filter(|c| c.modifier.contains(Modifier::UNDERLINED))
+                    .map(|c| c.symbol())
+                    .collect();
+                assert_eq!(marked, path, "{w}x{h}");
+                assert!(b.content.iter().filter(|c| c.modifier.contains(Modifier::UNDERLINED)).all(|c| c.fg == CYAN));
                 assert!(s.contains("services see your IP"), "{w}x{h}\n{s}");
                 assert!(s.contains("no files uploaded"), "{w}x{h}\n{s}");
             }

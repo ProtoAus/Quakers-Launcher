@@ -351,19 +351,17 @@ fn pick_root(a: &Args) -> Result<Option<Pick>> {
         } else {
             ""
         };
-        let mut detail = shown.clone();
-        for line in [problem.as_str(), privacy, note.as_str()] {
-            if !line.is_empty() {
-                detail.push('\n');
-                detail.push_str(line);
-            }
-        }
+        let detail = [problem.as_str(), privacy, note.as_str()]
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         let mut options = Vec::new();
         if !first.is_empty() {
             options.push(first);
         }
         options.extend([OTHER, "Cancel"]);
-        match ui::menu(title, &detail, &options, 0)?.map(|i| options[i]) {
+        match ui::menu(title, &shown, &detail, &options, 0)?.map(|i| options[i]) {
             Some(OTHER) => {
                 let Some(text) = ui::input(
                     "Where should World of Surf go?",
