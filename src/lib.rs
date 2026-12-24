@@ -8,6 +8,7 @@
 pub mod config;
 pub mod confirm;
 pub mod download;
+pub mod ftesurf_dlss;
 pub mod ftesurf_folder;
 pub mod ftesurf_migrate;
 pub mod ftesurf_update;

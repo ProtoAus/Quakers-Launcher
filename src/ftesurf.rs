@@ -2,8 +2,8 @@
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use quakers_launcher::{
-    download, ftesurf_folder as folder, ftesurf_migrate as migrate, ftesurf_ui as ui,
-    ftesurf_update as u, ftesurf_update::Identity,
+    download, ftesurf_dlss as dlss, ftesurf_folder as folder, ftesurf_migrate as migrate,
+    ftesurf_ui as ui, ftesurf_update as u, ftesurf_update::Identity,
 };
 use std::{
     fs,
@@ -969,7 +969,31 @@ async fn run(a: &Args) -> Result<()> {
         exe.is_file() && u::checked_path(&root, "default.fmf", id)?.is_file(),
         "FTESurf is not installed here; enable updates to install it"
     );
-    if !ui::confirm("Play World of Surf?", a.yes)? {
+    // Optional graphics never inherit game/update consent. Leave automation, the offline
+    // switch, development checkouts and the engine's restart handoff exactly as they were.
+    let mut preset = None;
+    let play = if ui::interactive(a.yes) && !a.offline && !development && !a.wait_for_game {
+        loop {
+            match ui::play_menu()? {
+                Some(0) => break true,
+                Some(2) => match dlss::setup(&lock, id).await {
+                    Ok(Some(choice)) => {
+                        preset = Some(choice);
+                        break true;
+                    }
+                    Ok(None) => continue,
+                    Err(error) => ui::dismiss(
+                        "NVIDIA setup stopped. Normal play is still available.",
+                        &format!("{error:#}"),
+                    )?,
+                },
+                _ => break false,
+            }
+        }
+    } else {
+        ui::confirm("Play World of Surf?", a.yes)?
+    };
+    if !play {
         ui::message(
             "Launch cancelled. Your installation is ready for next time.",
             "",
@@ -985,9 +1009,11 @@ async fn run(a: &Args) -> Result<()> {
     // if another launcher wins that small gap, the engine refuses to boot, not a mixed set.
     lock.unlock()?;
     let mut game = std::process::Command::new(exe);
-    game.args(["-manifest", "default.fmf"])
-        .args(&a.game_args)
-        .current_dir(&root);
+    game.args(["-manifest", "default.fmf"]);
+    if let Some(choice) = preset {
+        game.args(choice.args());
+    }
+    game.args(&a.game_args).current_dir(&root);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

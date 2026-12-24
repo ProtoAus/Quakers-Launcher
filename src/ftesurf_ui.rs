@@ -688,6 +688,33 @@ fn paste(text: &str, value: &mut Vec<char>, cursor: &mut usize) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum MenuKind {
+    Normal,
+    Play,
+    Install,
+}
+
+fn menu_answer(
+    kind: MenuKind,
+    key: KeyEvent,
+    selected: &mut usize,
+    count: usize,
+) -> Option<Option<usize>> {
+    if kind == MenuKind::Install && matches!(key.code, KeyCode::Char('1'..='9')) {
+        return None; // do not let a held number shortcut approve an install
+    }
+    if kind == MenuKind::Play && key.kind == KeyEventKind::Press {
+        match key.code {
+            KeyCode::Char('y' | 'Y') => return Some(Some(0)),
+            KeyCode::Char('n' | 'N') => return Some(Some(1)),
+            KeyCode::Char('d' | 'D') => return Some(Some(2)),
+            _ => (),
+        }
+    }
+    menu_key(key, selected, count)
+}
+
 #[derive(Clone)]
 enum Page {
     Status(String, String),
@@ -698,7 +725,9 @@ enum Page {
         reply: mpsc::Sender<bool>,
     },
     Download(Arc<Progress>, Arc<AtomicBool>),
+    Optional(String, String, Arc<AtomicBool>),
     Menu {
+        kind: MenuKind,
         title: String,
         path: String,
         detail: String,
@@ -785,15 +814,20 @@ fn render_loop(state: &State, ready: mpsc::Sender<Result<()>>) {
                     ..
                 } => draw_choice(f, question, detail, *yes, tick, &info),
                 Page::Download(p, _) => draw_download(f, p, &rate, tick, false, &info),
+                Page::Optional(title, detail, _) => {
+                    draw_notice(f, title, detail, tick, "[ Esc ] Cancel setup", &info)
+                }
                 // The folder question shows its path itself; its rows go to the consent text.
-                Page::Menu {
-                    title,
-                    path,
-                    detail,
-                    options,
-                    selected,
-                    ..
-                } => draw_menu(f, title, path, detail, options, *selected, tick, &Info::default()),
+                Page::Menu { kind, title, path, detail, options, selected, .. } => {
+                    if *kind == MenuKind::Install && (f.area().width < 60 || f.area().height < 24) {
+                        draw_notice(f, "Enlarge window to 60 x 24", "Esc to go back", tick,
+                            "[ Esc ] Back", &Info::default());
+                    } else if *kind == MenuKind::Play && f.area().height >= 22 {
+                        draw_menu(f, title, path, detail, options, *selected, tick, &info);
+                    } else {
+                        draw_menu(f, title, path, detail, options, *selected, tick, &Info::default());
+                    }
+                }
                 Page::Input {
                     title,
                     detail,
@@ -828,13 +862,12 @@ fn render_loop(state: &State, ready: mpsc::Sender<Result<()>>) {
             if let Event::Key(key) = event {
                 let mut page = state.page.lock().unwrap();
                 match &mut *page {
-                    Page::Menu {
-                        selected,
-                        options,
-                        reply,
-                        ..
-                    } => {
-                        if let Some(answer) = menu_key(key, selected, options.len()) {
+                    Page::Menu { kind, selected, options, reply, .. } => {
+                        if let Some(answer) = menu_answer(*kind, key, selected, options.len()) {
+                            if *kind == MenuKind::Install && answer.is_some() &&
+                                !matches!(terminal::size(), Ok((w, h)) if w >= 60 && h >= 24) {
+                                continue;
+                            }
                             reply.send(answer).ok();
                             *page = Page::Status("One moment…".into(), String::new());
                         }
@@ -862,6 +895,9 @@ fn render_loop(state: &State, ready: mpsc::Sender<Result<()>>) {
                     Page::Dismiss { reply, .. } if decision(key).is_some() => {
                         reply.send(true).ok();
                         *page = Page::Status("Closing…".into(), String::new());
+                    }
+                    Page::Optional(_, _, cancel) if decision(key) == Some(false) => {
+                        cancel.store(true, Ordering::Relaxed);
                     }
                     Page::Download(_, cancel) if decision(key) == Some(false) => {
                         cancel.store(true, Ordering::Relaxed);
@@ -896,7 +932,7 @@ fn render_loop(state: &State, ready: mpsc::Sender<Result<()>>) {
             Page::Input { reply, .. } => {
                 reply.send(None).ok();
             }
-            Page::Download(_, cancel) => {
+            Page::Download(_, cancel) | Page::Optional(_, _, cancel) => {
                 cancel.store(true, Ordering::Relaxed);
             }
             _ => (),
@@ -1065,7 +1101,19 @@ pub fn menu(
     options: &[&str],
     selected: usize,
 ) -> Result<Option<usize>> {
+    menu_kind(MenuKind::Normal, title, path, detail, options, selected)
+}
+
+fn menu_kind(
+    kind: MenuKind,
+    title: &str,
+    path: &str,
+    detail: &str,
+    options: &[&str],
+    selected: usize,
+) -> Result<Option<usize>> {
     ask(|reply| Page::Menu {
+        kind,
         title: title.into(),
         path: path.into(),
         detail: detail.into(),
@@ -1073,6 +1121,27 @@ pub fn menu(
         selected: selected.min(options.len().saturating_sub(1)),
         reply,
     })
+}
+
+const PLAY_OPTIONS: &[&str] = &["Yes", "No", "NVIDIA graphics (D)"];
+
+/// Keep Play the default, and keep the existing Y/N keyboard shortcuts.
+pub fn play_menu() -> Result<Option<usize>> {
+    menu_kind(MenuKind::Play, "Play World of Surf?", "", "", PLAY_OPTIONS, 0)
+}
+
+/// Never inherit automatic Yes, and don't accept consent with the disclosure clipped.
+pub(crate) fn optional_consent(title: &str, detail: &str) -> Result<bool> {
+    Ok(menu_kind(MenuKind::Install, title, "", detail, &["Back", "Install"], 0)? == Some(1))
+}
+
+pub(crate) fn optional_progress(title: &str, detail: &str, cancel: &Arc<AtomicBool>) -> Result<()> {
+    if let Some(state) = active() {
+        let mut page = state.page.lock().unwrap();
+        ensure!(!state.stop.load(Ordering::Relaxed) && state.error.lock().unwrap().is_none(), "Setup display stopped");
+        *page = Page::Optional(title.into(), detail.into(), cancel.clone());
+    }
+    Ok(())
 }
 
 /// P2558: one line of text, starting as `initial`; Esc answers None.
@@ -1553,6 +1622,41 @@ mod tests {
             save_snapshot(&format!("menu-{w}x{h}.json"), b);
         }
     }
+    #[test]
+    fn nvidia_options_and_consent_fit_the_minimum_window() {
+        for (w, h) in [(60, 24), (80, 24), (100, 32)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let options: Vec<_> = PLAY_OPTIONS.iter().map(|s| s.to_string()).collect();
+            let info = Info { folder: "C:\\Games".into(), installed: "0.2.7".into(), ..Info::default() };
+            t.draw(|f| draw_menu(f, "Play World of Surf?", "", "", &options, 0, 0, &info)).unwrap();
+            let s = text(t.backend().buffer());
+            for item in ["Play World of Surf?", "› Yes", "  No", "NVIDIA graphics (D)"] {
+                assert!(s.contains(item), "{w}x{h}: {item}\n{s}");
+            }
+            let detail = "About 358 MiB from official sources\nBuild adapter here. No system install.\nNVIDIA / GitHub see your IP. No files uploaded.\nDLSS and experimental NR licences in dlss.\nPersonal use only. Close the game first.";
+            let options = ["Back".to_string(), "Install".to_string()];
+            t.draw(|f| draw_menu(f, "Install experimental Neural Rendering?", "", detail,
+                &options, 0, 0, &Info::default())).unwrap();
+            let s = text(t.backend().buffer());
+            for item in detail.lines().chain(["› Back", "  Install"]) {
+                assert!(s.contains(item), "{w}x{h}: {item}\n{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn optional_install_is_not_a_play_shortcut_or_implicit_yes() {
+        let mut selected = 0;
+        let mut key = |kind, code| menu_answer(kind, KeyEvent::new(code, KeyModifiers::NONE), &mut selected, 3);
+        assert_eq!(key(MenuKind::Play, KeyCode::Char('d')), Some(Some(2)));
+        assert_eq!(key(MenuKind::Play, KeyCode::Char('n')), Some(Some(1)));
+        assert_eq!(key(MenuKind::Play, KeyCode::Char('Y')), Some(Some(0)));
+        assert_eq!(key(MenuKind::Install, KeyCode::Char('y')), None);
+        assert_eq!(key(MenuKind::Install, KeyCode::Char('2')), None);
+        assert_eq!(key(MenuKind::Install, KeyCode::Enter), Some(Some(0)));
+        assert_eq!(key(MenuKind::Install, KeyCode::Esc), Some(None));
+    }
+
     #[test]
     fn menu_keys_move_pick_and_cancel() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);

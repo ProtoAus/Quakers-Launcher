@@ -256,6 +256,19 @@ measure the bootstrap's dependencies/glibc floor; Windows verification does not
 prove Linux runtime behavior. The synthetic loopback fixtures and native
 handoff adapter are never distribution files or production-feed evidence.
 
+### Optional NVIDIA graphics
+
+1. Close the game. Start **WOS-Launcher** normally. On Linux, open it in a terminal, not the no-terminal offline shortcut. At **Play World of Surf?** press **D** for **NVIDIA graphics**. A normal **Yes** still plays without running setup.
+2. Choose **Quality** for speed or **DLAA** for smoother edges. They share one download. **Neural Rendering** is separate and experimental. It requires a newer Windows game, supported RTX GPU and driver. It isn't in either 0.2.7 download. Use native Linux for Quality/DLAA, not the Windows launcher in Proton. Setup stops if it detects Proton.
+3. Check the size and choose **Install** with the arrow keys and Enter. **Back** is the default. No administrator access, source ZIP, manual copying or NVIDIA account needed. Esc cancels downloads. A local build may finish before cancellation takes effect.
+4. Choose **Play with …** to switch to Vulkan, turn off multisampling and request the effect. **Back** keeps settings unchanged. Load a map and confirm **Active** in Graphics (0.2.7: check the console for `[DLSS SR]` with render sizes). Installed files alone do not prove GPU support. Checked in the 0.2.7 game on native Linux; Windows setup and Neural Rendering are not tested in a game yet. To switch back, press **D** on the Play screen and choose **Play without DLSS (OpenGL)**. This leaves files installed and puts back the multisampling level you had before DLSS. The game may remember graphics settings.
+
+**First setup:** use an RTX GPU, current Vulkan driver, writable local drive with hard links and x64 build tools for the personal adapter. Linux needs C/C++ tools and tar (`gcc` and `tar` on CachyOS, `build-essential` and `tar` on Ubuntu). Windows needs [Visual Studio 2022 Build Tools](https://aka.ms/vs/17/release/vs_BuildTools.exe) with **Desktop development with C++** and the Windows SDK. Setup uses built-in Windows PowerShell and tar; 7-Zip in Program Files also works for NR. Setup doesn't install system software. To use both effects on a compatible Windows game, choose NR first, then return for Quality. To switch from an SR-only adapter to NR, back up `dlss` outside the game first.
+
+**Privacy and verification:** consent is separate from game updates. No graphics downloads on automatic, offline, development, dry-run, no-launch or game-restart paths. Setup downloads pinned HTTPS inputs (NVIDIA [DLSS 310.9.16](https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt), Vulkan headers and the [game adapter](https://github.com/ProtoAus/ftequakers/tree/4ce73684b96e6aed0ab11c69a7023e31d43aa65d/tools/dlss) via GitHub, plus NVIDIA's RTX Remix package only for NR). Hosts see requests and IP, not game files or GPU details. Review `dlss/LICENSE-DLSS.txt` and, for NR, `dlss/LICENSE-NR.txt` before use. No NVIDIA runtime or prebuilt adapter is distributed with the launcher. Local builds are for personal use, not redistribution.
+
+Downloads have size limits and SHA-256 pins. On Windows runtime DLLs also require NVIDIA Authenticode signatures. Setup checks the newly built adapter in a separate process and keeps a local checksum for damage detection. It refuses links, conflicting files and unknown adapters. Rerunning checks installed files and can fill missing runtimes. Game updates don't manage `dlss/`.
+
 ### World of Surf launcher presentation
 
 The Surf bootstrap now displays **World of Surf** branding: a large neon SURF
