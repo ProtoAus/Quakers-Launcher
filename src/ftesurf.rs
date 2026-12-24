@@ -1026,7 +1026,7 @@ async fn run(a: &Args) -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        // Keep the untested non-Windows handoff unchanged.
+        ui::hand_over();
         let status = game.status()?;
         ensure!(status.success(), "game exited with {status}");
     }

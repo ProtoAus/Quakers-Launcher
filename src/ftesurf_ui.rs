@@ -755,6 +755,16 @@ struct State {
     stop: AtomicBool,
     quit: AtomicBool,
     error: Mutex<Option<String>>,
+    render: Mutex<Option<JoinHandle<()>>>,
+}
+impl State {
+    /// Stop drawing and wait until the terminal is back to normal.
+    fn close(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.render.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
 }
 static ACTIVE: Mutex<Option<Arc<State>>> = Mutex::new(None);
 fn active() -> Option<Arc<State>> {
@@ -944,7 +954,6 @@ fn render_loop(state: &State, ready: mpsc::Sender<Result<()>>) {
 /// Owns the alternate screen for the complete interactive workflow, not a phase.
 pub struct Session {
     state: Arc<State>,
-    handle: Option<JoinHandle<()>>,
 }
 impl Session {
     pub fn begin() -> Result<Option<Self>> {
@@ -962,6 +971,7 @@ impl Session {
             stop: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             error: Mutex::new(None),
+            render: Mutex::new(None),
         });
         let (ready, rx) = mpsc::channel();
         let render = state.clone();
@@ -970,19 +980,14 @@ impl Session {
             handle.join().ok();
             return Err(error);
         }
+        *state.render.lock().unwrap() = Some(handle);
         *current = Some(state.clone());
-        Ok(Some(Self {
-            state,
-            handle: Some(handle),
-        }))
+        Ok(Some(Self { state }))
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        self.state.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        self.state.close();
         let mut current = ACTIVE.lock().unwrap();
         if current
             .as_ref()
@@ -990,6 +995,15 @@ impl Drop for Session {
         {
             *current = None;
         }
+    }
+}
+
+/// Give the terminal to a game that shares it. Drawing on beside the game's own output crashed
+/// the launcher as soon as the terminal was full and refused a write.
+#[cfg(not(windows))]
+pub fn hand_over() {
+    if let Some(state) = active() {
+        state.close();
     }
 }
 
