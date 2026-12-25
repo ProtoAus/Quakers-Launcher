@@ -302,7 +302,9 @@ shell is not killed. Startup/spawn errors still fail visibly; a later game crash
 is no longer reported as a launcher exit status. `--yes` skips these questions for automation;
 `--no-launch` never asks to launch. Redirected output stays plain and does not
 open the dashboard or add prompts; first-run permission still requires an
-interactive terminal or explicit `--yes` / `--offline`.
+interactive terminal or explicit `--yes` / `--offline`. Without either (Steam,
+a file manager) an installed game starts with no update check and permission
+stays unset; a launcher with no game beside it still refuses.
 
 The main percentage counts **successfully verified files**, not received bytes.
 The slim downloader shows an exact **Downloaded this session** network-byte
