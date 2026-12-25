@@ -698,6 +698,12 @@ async fn run(a: &Args) -> Result<()> {
         false
     } else if consent.exists() && (installed || fs::read_to_string(&consent)?.trim() == "1") {
         fs::read_to_string(&consent)?.trim() == "1"
+    } else if installed && !ui::interactive(false) && !(a.no_launch || a.verify || a.dry_run) {
+        // P2713: Steam and file managers start this without a terminal, where the question below could
+        // only fail unseen. As ftesurf.sh: play what is installed and leave permission unset, so the
+        // game's Play online or a later start in a terminal still asks.
+        ui::message("No terminal to ask about updates in: starting the installed game.", "")?;
+        false
     } else {
         ensure!(
             ui::interactive(false),
