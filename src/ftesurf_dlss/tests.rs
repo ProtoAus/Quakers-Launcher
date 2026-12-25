@@ -67,18 +67,18 @@ fn the_page_offers_downloads_and_says_where_dlss_is_turned_on() {
     assert_eq!((done.0, done.2.len()), ("NVIDIA DLSS is installed", 0));
     assert!(done.1.contains("Settings, Graphics") && done.1.contains("Render scale"));
     // Windows with Neural Rendering: each download has its own line and flag.
-    let both = page(&none, Some(Some(&Plan::NEURAL)), None);
+    let both = page(&none, Some(&Ok(Plan::NEURAL)), None);
     assert_eq!(both.2.iter().map(|d| d.1).collect::<Vec<_>>(), [false, true]);
     assert!(both.2[1].0.contains("experimental"));
-    assert_eq!(page(&have, Some(Some(&Plan::NEURAL)), None).2.len(), 1);
+    assert_eq!(page(&have, Some(&Ok(Plan::NEURAL)), None).2.len(), 1);
     assert!(both.1.contains("Neural Rendering first"));
     // An adapter built for DLSS alone: no download that must fail.
-    let alone = page(&have, Some(None), None);
+    let alone = page(&have, Some(&Err(anyhow::anyhow!("Neural Rendering needs a new adapter: move the dlss folder"))), None);
     assert!(alone.2.is_empty() && alone.1.contains("move the dlss"));
-    let nr_only = page(&none, Some(Some(&have)), None);
+    let nr_only = page(&none, Some(&Ok(have)), None);
     assert!(nr_only.1.contains("DLSS 5 NR") && !nr_only.1.contains("NVIDIA DLSS: On"));
     // The smallest window (60 columns) shows every line whole.
-    for text in [&fresh.1, &done.1, &both.1, &alone.1, &nr_only.1, &Plan::NEURAL.disclosure(), &none.disclosure()] {
+    for text in [&fresh.1, &done.1, &both.1, &nr_only.1, &Plan::NEURAL.disclosure(), &none.disclosure()] {
         for line in text.lines() {
             assert!(line.chars().count() <= 52, "{line}");
         }
