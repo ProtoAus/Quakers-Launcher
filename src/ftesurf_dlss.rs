@@ -1,5 +1,6 @@
 //! Personal DLSS setup, deliberately separate from the signed game feed. The player must
 //! ask for it on the Play screen. No server-supplied install paths, commands or code URLs.
+//! It only puts files in place: DLSS is turned on and off in the game's own settings.
 mod catalog;
 mod platform;
 #[cfg(test)]
@@ -37,117 +38,12 @@ const RECEIPT: &str = if cfg!(windows) {
 const NR_DLL: &str = "nvngx_dlssnr.dll";
 const SR_NOTICE: &str = "LICENSE-DLSS.txt";
 const NR_NOTICE: &str = "LICENSE-NR.txt";
-/// The anti-aliasing level the player had before DLSS turned it off.
-const MSAA_MEMORY: &str = "dlss-msaa";
 
 struct Asset(&'static str, &'static str, &'static str);
 impl Asset {
     fn name(&self) -> &'static str {
         self.1.rsplit('/').next().unwrap()
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Preset {
-    Quality,
-    Dlaa,
-    Neural,
-    /// The anti-aliasing level to put back, when DLSS had turned it off.
-    OpenGl(Option<&'static str>),
-}
-impl Preset {
-    // Fixed launcher-owned arguments, never forwarded from CLI text or an install file.
-    pub fn args(self) -> Vec<&'static str> {
-        let (key, value) = match self {
-            Self::Quality => ("vk_dlss", "1"),
-            Self::Dlaa => ("vk_dlss", "2"),
-            Self::Neural => ("vk_dlss_nr", "1"),
-            Self::OpenGl(msaa) => {
-                let mut args = vec![
-                    "+set",
-                    "vid_renderer",
-                    "gl",
-                    "+set",
-                    "vk_dlss",
-                    "0",
-                    "+set",
-                    "vk_dlss_nr",
-                    "0",
-                ];
-                if let Some(level) = msaa {
-                    args.extend(["+set", "vid_multisample", level]);
-                }
-                return args;
-            }
-        };
-        vec![
-            "+set",
-            "vid_renderer",
-            "vk",
-            "+set",
-            "vid_multisample",
-            "0",
-            "+set",
-            key,
-            value,
-        ]
-    }
-}
-
-/// The value a settings file gives `name`: `[set|seta] name "value"`, the last one winning.
-fn setting<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    text.lines().rev().find_map(|line| {
-        let mut words = line.split_whitespace();
-        let mut word = words.next()?;
-        if matches!(word, "set" | "seta") {
-            word = words.next()?;
-        }
-        (word == name).then(|| words.next().map(|value| value.trim_matches('"')))?
-    })
-}
-
-/// Only levels the game offers, as our own text: nothing read from a file reaches the command line.
-fn msaa_level(value: &str) -> Option<&'static str> {
-    ["2", "4", "8", "16"]
-        .into_iter()
-        .find(|level| *level == value.trim())
-}
-
-/// The game's saved settings, or the defaults it starts from before it has saved any.
-fn settings(root: &Path, id: Identity) -> Option<String> {
-    let game = id.game();
-    [
-        format!("{game}/{game}.cfg"),
-        format!("{game}/cfg/defaultuser.cfg"),
-    ]
-    .iter()
-    .find_map(|rel| {
-        let path = root.join(rel);
-        let small = inspect(&path).ok()??.len() <= 4 * MIB;
-        let bytes = small.then(|| fs::read(&path).ok())??;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
-    })
-}
-
-/// DLSS needs MSAA off and the game saves that, so note the level first. Off already (DLSS in
-/// use, or the player's choice) leaves an earlier note alone.
-fn remember_msaa(root: &Path, id: Identity) {
-    let level = settings(root, id).and_then(|text| msaa_level(setting(&text, "vid_multisample")?));
-    if let Some(level) = level {
-        // A convenience only: without the note, OpenGL just starts without MSAA.
-        let _ = update::write_meta(root, MSAA_MEMORY, level.as_bytes(), id);
-    }
-}
-
-/// The level to put back. Only while the saved settings are still the Vulkan ones with MSAA off:
-/// a player who later turned it off in OpenGL keeps that.
-fn forgotten_msaa(root: &Path, id: Identity) -> Option<&'static str> {
-    let text = settings(root, id)?;
-    let off = matches!(setting(&text, "vid_multisample"), Some("0" | "1"));
-    let vulkan = setting(&text, "vid_renderer").is_some_and(|name| name.contains("vk"));
-    let path = root.join(update::META).join(MSAA_MEMORY);
-    let note = (inspect(&path).ok()??.len() <= 8).then(|| fs::read_to_string(&path).ok())??;
-    (off && vulkan).then(|| msaa_level(&note))?
 }
 
 fn has(bytes: &[u8], marker: &str) -> bool {
@@ -202,6 +98,14 @@ struct Plan {
     neural: bool,
 }
 impl Plan {
+    /// Everything Neural Rendering needs, from nothing.
+    const NEURAL: Self = Self {
+        build: true,
+        runtime: true,
+        license: true,
+        nr_license: true,
+        neural: true,
+    };
     fn inspect(dest: &Path, neural: bool) -> Result<Self> {
         ensure!(
             !neural || cfg!(windows),
@@ -229,7 +133,7 @@ impl Plan {
                 ensure!(matched(&bridge, hash.trim())?, "Your DLSS adapter changed. Retry setup.");
                 if neural {
                     ensure!(has(&fs::read(&bridge)?, "NR create"),
-                        "Your adapter is for Super Resolution only. Back up dlss outside the game, then choose Neural Rendering first.");
+                        "Your adapter is for Super Resolution only. Back up dlss outside the game, then download Neural Rendering first.");
                 }
             }
             _ => bail!("Found a manual or incomplete DLSS setup. Normal play keeps it. To start fresh, move dlss outside the game first."),
@@ -258,7 +162,7 @@ impl Plan {
     fn archive(&self) -> bool {
         self.neural && (self.build || self.runtime || self.nr_license)
     }
-    fn disclosure(&self) -> String {
+    fn size(&self) -> String {
         let size = if self.archive() {
             351
         } else if self.runtime {
@@ -272,18 +176,26 @@ impl Plan {
         } else {
             4
         };
-        let work = if self.build {
-            "Build adapter here. No system install."
+        if size == 0 {
+            "under 1 MiB".into()
         } else {
-            "Keep your existing adapter."
-        };
-        let notice = if self.neural {
-            "DLSS and experimental NR licences in dlss."
+            format!("{size} MiB")
+        }
+    }
+    fn disclosure(&self) -> String {
+        let mut text = format!(
+            "{} from NVIDIA and GitHub, who see your IP.\nNothing is uploaded. Saved in the dlss folder.",
+            self.size()
+        );
+        if self.build {
+            text += "\nOne small part is built on this PC.";
+        }
+        text += if self.neural {
+            "\nLicences: dlss/LICENSE-DLSS.txt and LICENSE-NR.txt"
         } else {
-            "NVIDIA licence: dlss/LICENSE-DLSS.txt"
+            "\nNVIDIA's licence: dlss/LICENSE-DLSS.txt"
         };
-        format!("{}\n{work}\nNVIDIA / GitHub see your IP. No files uploaded.\n{notice}\nPersonal use only. Close the game first.",
-            if size == 0 { "Licence only (under 1 MiB)".into() } else { format!("About {size} MiB from official sources") })
+        text + "\nFor personal use only. Close the game first."
     }
 }
 
@@ -333,7 +245,7 @@ impl Transfer {
     }
     fn status(&self, detail: &str) -> Result<()> {
         ensure!(!self.cancel.load(Ordering::Relaxed), "Setup cancelled");
-        ui::optional_progress("Preparing NVIDIA graphics", detail, &self.cancel)
+        ui::optional_progress("Downloading NVIDIA DLSS", detail, &self.cancel)
     }
     async fn get(&self, asset: &Asset, path: &Path, limit: u64) -> Result<()> {
         self.status(&format!("Downloading {}", asset.name()))?;
@@ -442,7 +354,7 @@ async fn install(lock: &InstallLock, id: Identity, plan: &Plan, transfer: &Trans
         for asset in BUILD {
             transfer.get(asset, &dir.join(asset.1), 10 * MIB).await?;
         }
-        transfer.status("Building and checking your game adapter")?;
+        transfer.status("Building the part that connects DLSS to the game")?;
         platform::build(dir, plan.neural)?;
         let bridge = dir.join(BRIDGE);
         ensure!(
@@ -475,8 +387,39 @@ async fn install(lock: &InstallLock, id: Identity, plan: &Plan, transfer: &Trans
     publish(dir, &dest, &files)
 }
 
+const ABOUT: &str = "The game draws a smaller picture and your RTX card\nenlarges it: more FPS, nearly the same look.\nThis only downloads the files.\nYou turn it on in the game's settings.";
+const TURN_ON: &str = "Turn it on in the game, in Settings, Graphics:\nRenderer: Vulkan, then Restart video\nNVIDIA DLSS: On\nRender scale: lower gives more FPS";
+
+/// The page's title, text and downloads (label, Neural Rendering) for what is installed.
+/// `nr`: None where this game or system has no Neural Rendering.
+fn page(sr: &Plan, nr: Option<&Plan>, card: Option<&str>) -> (&'static str, String, Vec<(String, bool)>) {
+    let mut downloads = Vec::new();
+    if !sr.done() {
+        downloads.push((format!("Download DLSS ({})", sr.size()), false));
+    }
+    if let Some(plan) = nr.filter(|plan| !plan.done()) {
+        downloads.push((
+            format!("Download Neural Rendering ({}, experimental)", plan.size()),
+            true,
+        ));
+    }
+    let nr_ready = nr.is_some_and(Plan::done);
+    if sr.done() || nr_ready {
+        let title = if sr.done() {
+            "NVIDIA DLSS is installed"
+        } else {
+            "Neural Rendering is installed"
+        };
+        return (title, TURN_ON.into(), downloads);
+    }
+    let card = card.map_or("DLSS needs an NVIDIA RTX card.".into(), |name| {
+        format!("Your card: {name}")
+    });
+    ("NVIDIA DLSS", format!("{ABOUT}\n{card}"), downloads)
+}
+
 /// Only called from the interactive Play menu, while the game's install lock is held.
-pub async fn setup(lock: &InstallLock, id: Identity) -> Result<Option<Preset>> {
+pub async fn setup(lock: &InstallLock, id: Identity) -> Result<()> {
     ensure!(
         cfg!(all(
             target_arch = "x86_64",
@@ -484,72 +427,41 @@ pub async fn setup(lock: &InstallLock, id: Identity) -> Result<Option<Preset>> {
         )),
         "Setup needs Windows or Linux x64."
     );
-    ensure!(!platform::proton(), "Proton is unverified. Use the native Linux launcher for Quality and DLAA. No files changed.");
+    ensure!(!platform::proton(), "This does not work through Proton. Use the Linux version of this launcher. No files changed.");
     let exe = update::checked_path(lock.root(), id.exec(), id)?;
     ensure!(
         inspect(&exe)?.is_some_and(|m| m.len() <= 128 * MIB),
         "Cannot identify this game build."
     );
-    let image = fs::read(&exe)?;
-    let nr = capability(&image, cfg!(windows))?;
-    let mut choices = vec!["Quality - more speed", "DLAA - smoother edges"];
-    if nr {
-        choices.push("Neural Rendering - experimental");
-    }
-    let fallback = choices.len();
-    choices.extend(["Play without DLSS (OpenGL)", "Back"]);
-    let note = if nr {
-        "NR needs a supported RTX card and driver."
-    } else if cfg!(windows) {
-        "No Neural Rendering in this game build."
-    } else {
-        "Neural Rendering requires Windows."
-    };
-    let Some(index) = ui::menu(
-        "NVIDIA graphics",
-        "",
-        &format!("{}\n{note}", platform::gpu_hint()),
-        &choices,
-        0,
-    )?
-    else {
-        return Ok(None);
-    };
-    let preset = match index {
-        0 => Preset::Quality,
-        1 => Preset::Dlaa,
-        2 if nr => Preset::Neural,
-        n if n == fallback => {
-            let msaa = forgotten_msaa(lock.root(), id);
-            let back = msaa.map_or(String::new(), |n| {
-                format!("Turns {n}x anti-aliasing back on.\n")
-            });
-            let answer = ui::menu(
-                "Switch to OpenGL?",
-                "",
-                &format!("Turns off DLSS. Keeps your downloaded files.\n{back}The game may save these settings."),
-                &["Play without DLSS", "Back"],
-                0,
-            )?;
-            return Ok((answer == Some(0)).then_some(Preset::OpenGl(msaa)));
-        }
-        _ => return Ok(None),
-    };
-    let neural = preset == Preset::Neural;
+    let has_nr = capability(&fs::read(&exe)?, cfg!(windows))?;
+    let card = platform::gpu();
     let dest = lock.root().join("dlss");
-    let plan = Plan::inspect(&dest, neural)?;
-    if !plan.done() {
+    loop {
+        let sr = Plan::inspect(&dest, false)?;
+        // An adapter built for DLSS alone fails this: offer the download, whose own check says what to do.
+        let nr = has_nr.then(|| Plan::inspect(&dest, true).unwrap_or(Plan::NEURAL));
+        let (title, detail, downloads) = page(&sr, nr.as_ref(), card.as_deref());
+        let labels: Vec<_> = downloads
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .chain(["Back"])
+            .collect();
+        let choice = ui::menu(title, "", &detail, &labels, 0)?;
+        let Some(&(_, neural)) = choice.and_then(|index| downloads.get(index)) else {
+            return Ok(());
+        };
+        let plan = Plan::inspect(&dest, neural)?;
         platform::preflight(plan.build, plan.archive())?;
         platform::require_closed(&exe)?;
         if !ui::optional_consent(
             if neural {
-                "Install experimental Neural Rendering?"
+                "Download experimental Neural Rendering?"
             } else {
-                "Install Quality and DLAA?"
+                "Download NVIDIA DLSS?"
             },
             &plan.disclosure(),
         )? {
-            return Ok(None);
+            continue;
         }
         let transfer = Transfer::new()?;
         let cancelled = async {
@@ -559,34 +471,11 @@ pub async fn setup(lock: &InstallLock, id: Identity) -> Result<Option<Preset>> {
         };
         tokio::select! {
             result = install(lock, id, &plan, &transfer) => result?,
-            _ = cancelled => return Ok(None),
+            _ = cancelled => continue,
         }
         ensure!(
             Plan::inspect(&dest, neural)?.done(),
-            "Setup incomplete. Run it again to check your files."
+            "The download is incomplete. Try again to check your files."
         );
     }
-    let check = if has(&image, "vk_dlss_status") {
-        "Load a map and check Graphics for Active."
-    } else {
-        "Load a map and check the console for [DLSS SR]."
-    };
-    let play = match preset {
-        Preset::Quality => "Play with Quality",
-        Preset::Dlaa => "Play with DLAA",
-        Preset::Neural => "Play with NR (Subtle)",
-        Preset::OpenGl(_) => unreachable!(),
-    };
-    let detail = format!("Files installed. {check}\nPlay switches to Vulkan and turns MSAA off.\nThe game may save these settings.");
-    let chosen = ui::menu(
-        "NVIDIA graphics",
-        "",
-        &detail,
-        &[play, "Back without changing settings"],
-        0,
-    )? == Some(0);
-    if chosen {
-        remember_msaa(lock.root(), id);
-    }
-    Ok(chosen.then_some(preset))
 }

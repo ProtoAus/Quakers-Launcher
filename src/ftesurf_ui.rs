@@ -1137,7 +1137,7 @@ fn menu_kind(
     })
 }
 
-const PLAY_OPTIONS: &[&str] = &["Yes", "No", "NVIDIA graphics (D)"];
+const PLAY_OPTIONS: &[&str] = &["Yes", "No", "Get NVIDIA DLSS (D)"];
 
 /// Keep Play the default, and keep the existing Y/N keyboard shortcuts.
 pub fn play_menu() -> Result<Option<usize>> {
@@ -1146,7 +1146,7 @@ pub fn play_menu() -> Result<Option<usize>> {
 
 /// Never inherit automatic Yes, and don't accept consent with the disclosure clipped.
 pub(crate) fn optional_consent(title: &str, detail: &str) -> Result<bool> {
-    Ok(menu_kind(MenuKind::Install, title, "", detail, &["Back", "Install"], 0)? == Some(1))
+    Ok(menu_kind(MenuKind::Install, title, "", detail, &["Back", "Download"], 0)? == Some(1))
 }
 
 pub(crate) fn optional_progress(title: &str, detail: &str, cancel: &Arc<AtomicBool>) -> Result<()> {
@@ -1644,15 +1644,15 @@ mod tests {
             let info = Info { folder: "C:\\Games".into(), installed: "0.2.7".into(), ..Info::default() };
             t.draw(|f| draw_menu(f, "Play World of Surf?", "", "", &options, 0, 0, &info)).unwrap();
             let s = text(t.backend().buffer());
-            for item in ["Play World of Surf?", "› Yes", "  No", "NVIDIA graphics (D)"] {
+            for item in ["Play World of Surf?", "› Yes", "  No", "Get NVIDIA DLSS (D)"] {
                 assert!(s.contains(item), "{w}x{h}: {item}\n{s}");
             }
-            let detail = "About 358 MiB from official sources\nBuild adapter here. No system install.\nNVIDIA / GitHub see your IP. No files uploaded.\nDLSS and experimental NR licences in dlss.\nPersonal use only. Close the game first.";
-            let options = ["Back".to_string(), "Install".to_string()];
-            t.draw(|f| draw_menu(f, "Install experimental Neural Rendering?", "", detail,
+            let detail = "358 MiB from NVIDIA and GitHub, who see your IP.\nNothing is uploaded. Saved in the dlss folder.\nOne small part is built on this PC.\nLicences: dlss/LICENSE-DLSS.txt and LICENSE-NR.txt\nFor personal use only. Close the game first.";
+            let options = ["Back".to_string(), "Download".to_string()];
+            t.draw(|f| draw_menu(f, "Download experimental Neural Rendering?", "", detail,
                 &options, 0, 0, &Info::default())).unwrap();
             let s = text(t.backend().buffer());
-            for item in detail.lines().chain(["› Back", "  Install"]) {
+            for item in detail.lines().chain(["› Back", "  Download"]) {
                 assert!(s.contains(item), "{w}x{h}: {item}\n{s}");
             }
         }
