@@ -433,7 +433,11 @@ fn page(sr: &Plan, nr: Option<&Result<Plan>>, card: Option<&str>) -> (&'static s
     } else {
         ""
     };
-    ("NVIDIA DLSS", format!("{ABOUT}\n{card}{first}"), downloads)
+    let mut text = format!("{ABOUT}\n{card}{first}");
+    if let Some(Err(error)) = nr {
+        text += &format!("\n{error:#}");
+    }
+    ("NVIDIA DLSS", text, downloads)
 }
 
 /// Only called from the interactive Play menu, while the game's install lock is held.
