@@ -978,7 +978,7 @@ async fn run(a: &Args) -> Result<()> {
                 Some(2) => {
                     if let Err(error) = dlss::setup(&lock, id).await {
                         ui::dismiss(
-                            "NVIDIA DLSS was not installed. You can still play.",
+                            "The NVIDIA download stopped. You can still play.",
                             &format!("{error:#}"),
                         )?;
                     }
