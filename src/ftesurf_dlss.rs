@@ -134,7 +134,7 @@ impl Plan {
                 ensure!(matched(&bridge, hash.trim())?, "Your DLSS adapter changed. Retry setup.");
                 if neural {
                     ensure!(has(&fs::read(&bridge)?, "NR create"),
-                        "Your adapter is for Super Resolution only. Back up dlss outside the game, then download Neural Rendering first.");
+                        "Neural Rendering needs a new adapter: move the dlss folder out of the game folder, then come back here.");
                 }
             }
             _ => bail!("Found a manual or incomplete DLSS setup. Normal play keeps it. To start fresh, move dlss outside the game first."),
@@ -394,19 +394,19 @@ const SR_ON: &str = "\nNVIDIA DLSS: On\nRender scale: lower gives more FPS";
 const NR_ON: &str = "\nDLSS 5 NR: Subtle, Medium or Full";
 
 /// The page's title, text and downloads (label, Neural Rendering) for what is installed.
-/// `nr`: None where this game or system has no Neural Rendering, Some(None) where the installed adapter has none.
-fn page(sr: &Plan, nr: Option<Option<&Plan>>, card: Option<&str>) -> (&'static str, String, Vec<(String, bool)>) {
+/// `nr`: None where this game or system has no Neural Rendering, an error where the files here have none.
+fn page(sr: &Plan, nr: Option<&Result<Plan>>, card: Option<&str>) -> (&'static str, String, Vec<(String, bool)>) {
     let mut downloads = Vec::new();
     if !sr.done() {
         downloads.push((format!("Download DLSS ({})", sr.size()), false));
     }
-    if let Some(plan) = nr.flatten().filter(|plan| !plan.done()) {
+    if let Some(plan) = nr.and_then(|nr| nr.as_ref().ok()).filter(|plan| !plan.done()) {
         downloads.push((
             format!("Download Neural Rendering ({}, experimental)", plan.size()),
             true,
         ));
     }
-    let nr_ready = nr.flatten().is_some_and(Plan::done);
+    let nr_ready = nr.is_some_and(|nr| nr.as_ref().is_ok_and(Plan::done));
     if sr.done() || nr_ready {
         let title = if sr.done() {
             "NVIDIA DLSS is installed"
@@ -420,8 +420,8 @@ fn page(sr: &Plan, nr: Option<Option<&Plan>>, card: Option<&str>) -> (&'static s
         if nr_ready {
             text += NR_ON;
         }
-        if nr == Some(None) {
-            text += "\nNeural Rendering needs a new adapter: move the dlss\nfolder out of the game folder, then come back here.";
+        if let Some(Err(error)) = nr {
+            text += &format!("\n{error:#}");
         }
         return (title, text, downloads);
     }
@@ -456,9 +456,9 @@ pub async fn setup(lock: &InstallLock, id: Identity) -> Result<()> {
     let dest = lock.root().join("dlss");
     loop {
         let sr = Plan::inspect(&dest, false)?;
-        // What passed above fails here only for an adapter built for DLSS alone.
-        let nr = has_nr.then(|| Plan::inspect(&dest, true).ok());
-        let (title, detail, downloads) = page(&sr, nr.as_ref().map(Option::as_ref), card.as_deref());
+        // An adapter built for DLSS alone is an error here.
+        let nr = has_nr.then(|| Plan::inspect(&dest, true));
+        let (title, detail, downloads) = page(&sr, nr.as_ref(), card.as_deref());
         let labels: Vec<_> = downloads
             .iter()
             .map(|(label, _)| label.as_str())
