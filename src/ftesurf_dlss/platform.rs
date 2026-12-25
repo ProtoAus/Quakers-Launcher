@@ -15,14 +15,13 @@ pub(super) fn proton() -> bool {
             .any(|name| std::env::var_os(name).is_some())
 }
 
-pub(super) fn gpu_hint() -> String {
+pub(super) fn gpu() -> Option<String> {
     // A local hint only. A GPU name cannot establish a supported driver or an active effect.
     #[cfg(windows)]
     let smi = system("nvidia-smi.exe").ok();
     #[cfg(not(windows))]
     let smi = Some(std::path::PathBuf::from("/usr/bin/nvidia-smi"));
-    let name = smi
-        .and_then(|path| {
+    smi.and_then(|path| {
             Command::new(path)
                 .args(["--query-gpu=name", "--format=csv,noheader"])
                 .output()
@@ -34,8 +33,7 @@ pub(super) fn gpu_hint() -> String {
             s.lines()
                 .find(|line| line.contains("RTX") && !line.contains(char::is_control))
                 .map(|s| s.chars().take(45).collect())
-        });
-    name.unwrap_or_else(|| "Requires an NVIDIA RTX card and Vulkan.".to_owned())
+        })
 }
 
 #[cfg(windows)]
@@ -96,7 +94,7 @@ fn seven_zip() -> Option<std::path::PathBuf> {
 }
 
 pub(super) fn require_closed(exe: &Path) -> Result<()> {
-    let help = "Close World of Surf before installing NVIDIA graphics.";
+    let help = "Close World of Surf before downloading DLSS.";
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;

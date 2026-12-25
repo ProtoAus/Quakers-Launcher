@@ -38,74 +38,51 @@ fn install_does_not_change_the_feed_or_public_game_argument_allowlists() {
             assert!(!update::managed(&format!("dlss/{name}"), id));
         }
     }
-    for choice in [Preset::Quality, Preset::Dlaa, Preset::Neural] {
-        let args: Vec<String> = choice.args().into_iter().map(String::from).collect();
-        assert!(update::checked_game_args(&args).is_err());
-        assert_eq!(
-            &args[..6],
-            ["+set", "vid_renderer", "vk", "+set", "vid_multisample", "0"]
-        );
-    }
-    assert_eq!(
-        Preset::OpenGl(None).args(),
-        [
-            "+set",
-            "vid_renderer",
-            "gl",
-            "+set",
-            "vk_dlss",
-            "0",
-            "+set",
-            "vk_dlss_nr",
-            "0"
-        ]
-    );
-    assert_eq!(&Preset::Dlaa.args()[7..], ["vk_dlss", "2"]);
-    assert_eq!(&Preset::Neural.args()[7..], ["vk_dlss_nr", "1"]);
 }
 
 #[test]
-fn opengl_puts_back_the_msaa_that_dlss_turned_off() {
-    let root = Folder::new();
-    let id = Identity::Legacy;
-    let game = root.0.join("ftesurf");
-    fs::create_dir_all(game.join("cfg")).unwrap();
-    let save = |renderer: &str, msaa: &str| {
-        let text = format!("bind x \"vid_multisample 2\"\nseta vid_renderer \"{renderer}\"\t//a\nseta vid_multisample \"{msaa}\"\t\t//The number\n");
-        fs::write(game.join("ftesurf.cfg"), text).unwrap();
+fn the_page_offers_downloads_and_says_where_dlss_is_turned_on() {
+    let have = Plan {
+        build: false,
+        runtime: false,
+        license: false,
+        nr_license: false,
+        neural: false,
     };
-    // No settings, no note: nothing to put back and nothing written.
-    remember_msaa(&root.0, id);
-    assert_eq!(forgotten_msaa(&root.0, id), None);
-    assert!(!root.0.join(update::META).exists());
-    // A new install has only the shipped defaults when DLSS is chosen.
-    fs::write(
-        game.join("cfg/defaultuser.cfg"),
-        "seta vid_multisample 4\r\n",
-    )
-    .unwrap();
-    remember_msaa(&root.0, id);
-    save("vk", "0");
-    assert_eq!(forgotten_msaa(&root.0, id), Some("4"));
-    // Choosing DLSS again keeps the note; a changed level replaces it.
-    remember_msaa(&root.0, id);
-    assert_eq!(forgotten_msaa(&root.0, id), Some("4"));
-    save("opengl", "8");
-    remember_msaa(&root.0, id);
-    assert_eq!(forgotten_msaa(&root.0, id), None, "MSAA is on already");
-    save("wlvk", "0");
-    assert_eq!(forgotten_msaa(&root.0, id), Some("8"));
-    assert_eq!(
-        &Preset::OpenGl(Some("8")).args()[9..],
-        ["+set", "vid_multisample", "8"]
-    );
-    // Turned off by hand in OpenGL afterwards: theirs.
-    save("gl", "0");
-    assert_eq!(forgotten_msaa(&root.0, id), None);
-    // The note is never passed on as it is.
-    save("vk", "0");
-    update::write_meta(&root.0, MSAA_MEMORY, b"4;quit", id).unwrap();
-    assert_eq!(forgotten_msaa(&root.0, id), None);
+    let none = Plan {
+        build: true,
+        runtime: true,
+        license: true,
+        ..have
+    };
+    let labels = |page: &(&str, String, Vec<(String, bool)>)| {
+        page.2.iter().map(|(label, _)| label.clone()).collect::<Vec<_>>()
+    };
+    let fresh = page(&none, None, Some("NVIDIA GeForce RTX 2080 SUPER"));
+    let size = if cfg!(windows) { "64 MiB" } else { "61 MiB" };
+    assert_eq!(labels(&fresh), [format!("Download DLSS ({size})")]);
+    assert!(fresh.1.contains("only downloads") && fresh.1.contains("Your card: NVIDIA GeForce RTX 2080 SUPER"));
+    assert!(page(&none, None, None).1.contains("needs an NVIDIA RTX card"));
+    let done = page(&have, None, None);
+    assert_eq!((done.0, done.2.len()), ("NVIDIA DLSS is installed", 0));
+    assert!(done.1.contains("Settings, Graphics") && done.1.contains("Render scale"));
+    // Windows with Neural Rendering: each download has its own line and flag.
+    let both = page(&none, Some(&Plan::NEURAL), None);
+    assert_eq!(both.2.iter().map(|d| d.1).collect::<Vec<_>>(), [false, true]);
+    assert!(both.2[1].0.contains("experimental"));
+    assert_eq!(page(&have, Some(&Plan::NEURAL), None).2.len(), 1);
+    // The smallest window (60 columns) shows every line whole.
+    for text in [&fresh.1, &done.1, &both.1, &Plan::NEURAL.disclosure(), &none.disclosure()] {
+        for line in text.lines() {
+            assert!(line.chars().count() <= 52, "{line}");
+        }
+    }
+    // No page starts the game or names a graphics mode to choose.
+    for shown in [&fresh, &done, &both] {
+        for word in ["Play", "Quality", "DLAA", "OpenGL"] {
+            assert!(!labels(shown).concat().contains(word) && !shown.1.contains(word), "{word}");
+        }
+    }
 }
 
 #[test]
@@ -115,11 +92,7 @@ fn fresh_plan_is_read_only_and_sr_does_not_fetch_nr() {
     let plan = Plan::inspect(&dest, false).unwrap();
     assert!(plan.build && plan.runtime && plan.license && !plan.archive());
     assert!(!dest.exists());
-    let nr = Plan {
-        neural: true,
-        nr_license: true,
-        ..plan
-    };
+    let nr = Plan::NEURAL;
     assert!(
         nr.archive()
             && nr

@@ -971,22 +971,18 @@ async fn run(a: &Args) -> Result<()> {
     );
     // Optional graphics never inherit game/update consent. Leave automation, the offline
     // switch, development checkouts and the engine's restart handoff exactly as they were.
-    let mut preset = None;
     let play = if ui::interactive(a.yes) && !a.offline && !development && !a.wait_for_game {
         loop {
             match ui::play_menu()? {
                 Some(0) => break true,
-                Some(2) => match dlss::setup(&lock, id).await {
-                    Ok(Some(choice)) => {
-                        preset = Some(choice);
-                        break true;
+                Some(2) => {
+                    if let Err(error) = dlss::setup(&lock, id).await {
+                        ui::dismiss(
+                            "NVIDIA DLSS was not installed. You can still play.",
+                            &format!("{error:#}"),
+                        )?;
                     }
-                    Ok(None) => continue,
-                    Err(error) => ui::dismiss(
-                        "NVIDIA setup stopped. Normal play is still available.",
-                        &format!("{error:#}"),
-                    )?,
-                },
+                }
                 _ => break false,
             }
         }
@@ -1010,9 +1006,6 @@ async fn run(a: &Args) -> Result<()> {
     lock.unlock()?;
     let mut game = std::process::Command::new(exe);
     game.args(["-manifest", "default.fmf"]);
-    if let Some(choice) = preset {
-        game.args(choice.args());
-    }
     game.args(&a.game_args).current_dir(&root);
     #[cfg(windows)]
     {
