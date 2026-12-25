@@ -75,6 +75,9 @@ fn the_page_offers_downloads_and_says_where_dlss_is_turned_on() {
     // An adapter built for DLSS alone: no download that must fail.
     let alone = page(&have, Some(&Err(anyhow::anyhow!("Neural Rendering needs a new adapter: move the dlss folder"))), None);
     assert!(alone.2.is_empty() && alone.1.contains("move the dlss"));
+    let other = page(&none, Some(&Err(anyhow::anyhow!("A different NR runtime is here"))), None);
+    assert_eq!((other.0, other.2.len()), ("NVIDIA DLSS", 1));
+    assert!(other.1.contains("different NR runtime"));
     let nr_only = page(&none, Some(&Ok(have)), None);
     assert!(nr_only.1.contains("DLSS 5 NR") && !nr_only.1.contains("NVIDIA DLSS: On"));
     // The smallest window (60 columns) shows every line whole.
